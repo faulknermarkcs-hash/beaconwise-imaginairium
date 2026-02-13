@@ -15,15 +15,24 @@ Run:
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Dict, Optional
 
 import streamlit as st
 
 from imaginairium.api_client import CommonsClient
 
+# Resolve Commons URL: env var wins over hardcoded localhost.
+# Render sets IMAGINAIRIUM_COMMONS_URL; COMMONS_PUBLIC_URL is a fallback.
+_DEFAULT_COMMONS_URL = (
+    os.environ.get("IMAGINAIRIUM_COMMONS_URL")
+    or os.environ.get("COMMONS_PUBLIC_URL")
+    or "http://127.0.0.1:8000"
+)
+
 
 def _get_client() -> CommonsClient:
-    base_url = st.session_state.get("base_url") or "http://127.0.0.1:8000"
+    base_url = st.session_state.get("base_url") or _DEFAULT_COMMONS_URL
     token = st.session_state.get("token") or ""
     return CommonsClient(base_url=base_url, bearer_token=token)
 
@@ -33,6 +42,17 @@ def _render_response(title: str, data: Dict[str, Any]) -> None:
     st.code(json.dumps(data, indent=2, sort_keys=True), language="json")
 
 
+# ---------------------------------------------------------------------------
+# Session state initialization — runs once per session.
+# Ensures env-var URL wins even if Streamlit has cached "localhost" in session state.
+# This must run BEFORE any st.text_input with key="base_url" renders.
+# ---------------------------------------------------------------------------
+_is_localhost = lambda url: not url or "127.0.0.1" in url or "localhost" in url
+
+if _is_localhost(st.session_state.get("base_url")) and not _is_localhost(_DEFAULT_COMMONS_URL):
+    st.session_state["base_url"] = _DEFAULT_COMMONS_URL
+
+
 st.set_page_config(page_title="ImaginAIrium — Governed Co-Creation", layout="wide")
 st.title("ImaginAIrium")
 st.caption("MVP vertical slice: Workspaces → Sessions → Send & Checkpoint → Export chain/keys")
@@ -40,7 +60,7 @@ st.caption("MVP vertical slice: Workspaces → Sessions → Send & Checkpoint �
 
 with st.sidebar:
     st.subheader("Connection")
-    st.text_input("Commons API base URL", key="base_url", value=st.session_state.get("base_url", "http://127.0.0.1:8000"))
+    st.text_input("Commons API base URL", key="base_url", value=st.session_state.get("base_url", _DEFAULT_COMMONS_URL))
     st.text_input("Bearer token", key="token", type="password", value=st.session_state.get("token", ""))
     st.divider()
     st.subheader("Active IDs")
