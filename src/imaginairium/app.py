@@ -168,14 +168,81 @@ with tab_session:
             st.caption("Create a session to start sending messages.")
         else:
             st.markdown(f"**Active session:** `{session_id}`")
-            message = st.text_area("Message", height=140, placeholder="Write something to test the governed loop...")
 
-            b1, b2, b3 = st.columns([1, 1, 2])
+            # ----------------------------------------------------------------
+            # TEK role guide
+            # ----------------------------------------------------------------
+            with st.expander("ℹ️ TEK roles — what the checkpoint requires", expanded=False):
+                st.markdown("""
+A governed session needs **at least one message per required role** before a checkpoint can PASS:
+
+| Role | Message type | Purpose |
+|------|-------------|---------|
+| **Primary** | `proposal` | Proposes the idea / output |
+| **Challenger** | `challenge` | Critiques or stress-tests it |
+| **Evidence** | `evidence` | Provides supporting data |
+| **Arbiter** | `arbitration` | Makes the final decision |
+
+Each role should be held by a **different principal** (different tokens).  
+`Contributor` / `comment` messages are always allowed but don't satisfy validator requirements.
+                """)
+
+            # ----------------------------------------------------------------
+            # Message composer
+            # ----------------------------------------------------------------
+            c_left, c_right = st.columns([2, 1])
+            with c_left:
+                message = st.text_area(
+                    "Message content",
+                    height=140,
+                    placeholder="Write your message...",
+                    key="msg_content",
+                )
+            with c_right:
+                role = st.selectbox(
+                    "Role",
+                    ["Primary", "Challenger", "Evidence", "Arbiter", "Contributor"],
+                    index=4,  # default Contributor
+                    key="msg_role",
+                )
+                message_type = st.selectbox(
+                    "Message type",
+                    ["proposal", "challenge", "evidence", "arbitration", "comment"],
+                    index=4,  # default comment
+                    key="msg_type",
+                )
+                provider = st.selectbox(
+                    "Provider",
+                    ["human", "anthropic", "openai"],
+                    index=0,
+                    key="msg_provider",
+                )
+
+            # Auto-sync role → message_type for convenience
+            _role_type_map = {
+                "Primary": "proposal",
+                "Challenger": "challenge",
+                "Evidence": "evidence",
+                "Arbiter": "arbitration",
+                "Contributor": "comment",
+            }
+            if st.session_state.get("msg_role") in _role_type_map:
+                expected_type = _role_type_map[st.session_state["msg_role"]]
+                if st.session_state.get("msg_type") != expected_type:
+                    st.caption(f"💡 Suggested message type for {role}: **{expected_type}**")
+
+            b1, b2, b3 = st.columns([1, 1, 1])
             with b1:
                 if st.button("Send", use_container_width=True):
                     try:
                         client = _get_client()
-                        res = client.post_message(session_id=session_id, content=message)
+                        res = client.post_message(
+                            session_id=session_id,
+                            content=message,
+                            role=role,
+                            message_type=message_type,
+                            provider=provider,
+                        )
                         _render_response("Message accepted", res)
                     except Exception as e:
                         st.error(str(e))
@@ -184,19 +251,50 @@ with tab_session:
                 if st.button("Send & Checkpoint", type="primary", use_container_width=True):
                     try:
                         client = _get_client()
-                        send_res = client.post_message(session_id=session_id, content=message)
+                        send_res = client.post_message(
+                            session_id=session_id,
+                            content=message,
+                            role=role,
+                            message_type=message_type,
+                            provider=provider,
+                        )
                         cp_res = client.checkpoint_publish(session_id=session_id)
                         _render_response("Message accepted", send_res)
-                        _render_response("Checkpoint published", cp_res)
+
+                        # Colour-code checkpoint outcome
+                        status = cp_res.get("status", "")
+                        if status == "published":
+                            st.success("✅ Checkpoint PASSED — session published")
+                        elif status == "blocked":
+                            st.error("🔴 Checkpoint BLOCKED by TEK validators")
+                        elif status == "deferred":
+                            st.warning("🟡 Checkpoint DEFERRED — manual review required")
+                        _render_response("Checkpoint result", cp_res)
                     except Exception as e:
                         st.error(str(e))
 
             with b3:
-                if st.button("Refresh message history", use_container_width=True):
+                if st.button("Show history", use_container_width=True):
                     try:
                         client = _get_client()
-                        res = client.list_session_messages(session_id=session_id)
-                        _render_response("Messages", res)
+                        msgs = client.list_session_messages(session_id=session_id)
+                        # Display as readable table not raw JSON
+                        if msgs:
+                            st.markdown(f"**{len(msgs)} message(s) in session:**")
+                            for m in msgs:
+                                badge = {
+                                    "Primary": "🟦",
+                                    "Challenger": "🟥",
+                                    "Evidence": "🟩",
+                                    "Arbiter": "🟨",
+                                }.get(m.get("role", ""), "⬜")
+                                st.markdown(
+                                    f"{badge} **{m.get('role','?')}** "
+                                    f"({m.get('message_type','?')}) "
+                                    f"— {m.get('content','')[:120]}"
+                                )
+                        else:
+                            st.caption("No messages yet.")
                     except Exception as e:
                         st.error(str(e))
 
