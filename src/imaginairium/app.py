@@ -364,12 +364,19 @@ with tab_audit:
         st.markdown(f"Exports are generated from **session** `{session_id}`.")
 
         client = _get_client()
+
+        # Fetch once, reuse across buttons (fast + consistent)
+        def _fetch_exports() -> tuple[Dict[str, Any], Dict[str, Any]]:
+            chain = client.audit_export_chain(session_id=session_id)
+            keys = client.audit_export_keys()
+            return chain, keys
+
         c1, c2 = st.columns(2)
 
         with c1:
             if st.button("Export chain.json", use_container_width=True):
                 try:
-                    chain = client.audit_export_chain(session_id=session_id)
+                    chain, _keys = _fetch_exports()
                     st.download_button(
                         label="Download chain.json",
                         data=json.dumps(chain, indent=2, sort_keys=True).encode("utf-8"),
@@ -384,7 +391,7 @@ with tab_audit:
         with c2:
             if st.button("Export keys.json", use_container_width=True):
                 try:
-                    keys = client.audit_export_keys()
+                    _chain, keys = _fetch_exports()
                     st.download_button(
                         label="Download keys.json",
                         data=json.dumps(keys, indent=2, sort_keys=True).encode("utf-8"),
@@ -397,6 +404,27 @@ with tab_audit:
                     st.error(str(e))
 
         st.divider()
+
+        # ✅ NEW: One-click audit bundle
+        st.markdown("### One-click audit bundle")
+        st.caption("Downloads a zip containing chain.json + keys.json + audit_report.txt")
+
+        if st.button("Download audit bundle (.zip)", type="primary", use_container_width=True):
+            try:
+                chain, keys = _fetch_exports()
+                bundle_bytes = _make_audit_bundle_zip(session_id=session_id, chain=chain, keys=keys)
+                st.download_button(
+                    label="Click to download audit_bundle.zip",
+                    data=bundle_bytes,
+                    file_name="audit_bundle.zip",
+                    mime="application/zip",
+                    use_container_width=True,
+                )
+                st.success("Audit bundle prepared ✅")
+            except Exception as e:
+                st.error(str(e))
+
+        st.divider()
         st.markdown("#### External verification")
         st.code(
             """# From the repo root (where tek-audit/ exists):
@@ -404,4 +432,3 @@ python3 tek-audit/verify_chain.py chain.json keys.json
 """,
             language="bash",
         )
-
