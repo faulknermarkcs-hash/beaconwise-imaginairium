@@ -1,22 +1,23 @@
 """
-imaginairium/api_client.py — HTTP client for the Commons service.
+imaginairium/api_client.py — HTTP client for the Commons (M3) service.
 
-Behavior:
-- Reads Commons base URL from environment in this priority order:
-  1) IMAGINAIRIUM_COMMONS_URL
-  2) COMMONS_PUBLIC_URL
-  3) COMMONS_INTERNAL_URL
-  4) http://127.0.0.1:8000 (LOCAL DEV ONLY)
+Interface contract:
+  - GW-03: Principal identity NEVER sent in request body. Token-only.
+  - Auth: Bearer token always in Authorization header.
+  - All identity is resolved server-side from the token.
 
-- On Render/production, it will NOT silently fall back to localhost.
-  It will raise a clear error telling you which env vars it found.
+Mismatches fixed in this revision:
+  1. Constructor: CommonsClient(base_url, bearer_token) — no Config dataclass
+  2. create_workspace(name, created_by)  → POST /workspaces/
+  3. create_session(workspace_id, goal)  → POST /sessions/  (space_id = workspace_id)
+  4. post_message(..., content, role)    → role defaults to "Contributor"
+  5. list_session_messages()             → alias for list_messages()
 """
-
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import requests
 
@@ -25,36 +26,11 @@ class CommonsError(RuntimeError):
     pass
 
 
-def _is_truthy(s: Optional[str]) -> bool:
-    return bool(s and str(s).strip())
-
-
-def _pick_commons_base_url() -> str:
-    # Priority order — supports your new COMMONS_* vars too
-    candidates = [
-        ("IMAGINAIRIUM_COMMONS_URL", os.getenv("IMAGINAIRIUM_COMMONS_URL")),
-        ("COMMONS_PUBLIC_URL", os.getenv("COMMONS_PUBLIC_URL")),
-        ("COMMONS_INTERNAL_URL", os.getenv("COMMONS_INTERNAL_URL")),
-    ]
-
-    for k, v in candidates:
-        if _is_truthy(v):
-            return str(v).strip().rstrip("/")
-
-    # If nothing provided, default to localhost (dev)
-    return "http://127.0.0.1:8000"
-
-
-def _in_production() -> bool:
-    # Render sets RENDER=1 (commonly), and PORT is almost always present.
-    # We'll treat presence of PORT as "likely deployed".
-    return _is_truthy(os.getenv("RENDER")) or _is_truthy(os.getenv("PORT"))
-
-
+# Legacy compat — kept for any callers that still use ClientConfig
 @dataclass(frozen=True)
 class ClientConfig:
     base_url: str
-    token: str = ""
+    token: str
 
 
 class CommonsClient:
@@ -62,51 +38,24 @@ class CommonsClient:
         self,
         base_url: Optional[str] = None,
         bearer_token: Optional[str] = None,
-        config: Any = None,  # legacy compat
-        timeout_s: int = 20,
+        # Legacy: CommonsClient(config=ClientConfig(...))
+        config: Any = None,
     ):
-        self._timeout = timeout_s
-
-        # Legacy compat: CommonsClient(config=ClientConfig(...))
         if config is not None:
-            base = getattr(config, "base_url", "") or ""
-            token = getattr(config, "token", "") or ""
+            self._base = getattr(config, "base_url", "").rstrip("/")
+            self._token = getattr(config, "token", "")
         else:
-            base = (base_url or _pick_commons_base_url() or "").strip()
-            token = (bearer_token or os.getenv("IMAGINAIRIUM_API_TOKEN") or "").strip()
+            self._base = (base_url or os.environ.get("IMAGINAIRIUM_COMMONS_URL", "http://127.0.0.1:8000")).rstrip("/")
+            self._token = bearer_token or os.environ.get("IMAGINAIRIUM_API_TOKEN", "")
 
-        base = base.rstrip("/")
-
-        # DEBUG LOG — shows up in Render logs so you can see what it read
-        env_snapshot = {
-            "IMAGINAIRIUM_COMMONS_URL": os.getenv("IMAGINAIRIUM_COMMONS_URL"),
-            "COMMONS_PUBLIC_URL": os.getenv("COMMONS_PUBLIC_URL"),
-            "COMMONS_INTERNAL_URL": os.getenv("COMMONS_INTERNAL_URL"),
-            "RENDER": os.getenv("RENDER"),
-            "PORT": os.getenv("PORT"),
-        }
-        print(f"[CommonsClient] base_url_resolved={base!r} env_snapshot={env_snapshot}")
-
-        # Production safety: never silently use localhost on Render
-        if _in_production() and base.startswith("http://127.0.0.1"):
-            raise CommonsError(
-                "Commons base URL resolved to localhost in production. "
-                "Set one of: IMAGINAIRIUM_COMMONS_URL or COMMONS_PUBLIC_URL "
-                f"(env seen: {env_snapshot})."
-            )
-
-        self._base = base
-        self._token = token
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
 
     def _headers(self) -> Dict[str, str]:
-        h = {}
-        if self._token:
-            h["Authorization"] = f"Bearer {self._token}"
-        return h
+        return {"Authorization": f"Bearer {self._token}"}
 
     def _url(self, path: str) -> str:
-        if not path.startswith("/"):
-            path = "/" + path
         return f"{self._base}{path}"
 
     def _raise(self, r: requests.Response) -> None:
@@ -117,28 +66,119 @@ class CommonsClient:
         raise CommonsError(f"HTTP {r.status_code}: {detail}")
 
     def _get(self, path: str) -> requests.Response:
-        r = requests.get(self._url(path), headers=self._headers(), timeout=self._timeout)
+        r = requests.get(self._url(path), headers=self._headers(), timeout=20)
         if r.status_code >= 400:
             self._raise(r)
         return r
 
     def _post(self, path: str, payload: Dict[str, Any]) -> requests.Response:
-        r = requests.post(
-            self._url(path),
-            headers=self._headers(),
-            json=payload,
-            timeout=self._timeout,
-        )
+        r = requests.post(self._url(path), headers=self._headers(), json=payload, timeout=20)
         if r.status_code >= 400:
             self._raise(r)
         return r
 
-    # ---- Workspaces ----
-    def create_workspace(self, name: str, created_by: str, policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    # ------------------------------------------------------------------
+    # Workspaces
+    # ------------------------------------------------------------------
+
+    def create_workspace(
+        self,
+        name: str,
+        created_by: str,
+        policy: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /workspaces/
+        Bootstrap endpoint: no prior token required.
+        Server issues a scoped token for the creator.
+        GW-03: created_by accepted here ONLY because no token exists yet.
+        """
         payload: Dict[str, Any] = {"name": name, "created_by": created_by}
-        if policy is not None:
+        if policy:
             payload["policy"] = policy
         return self._post("/workspaces/", payload).json()
 
-    def get_workspace(self, workspace_id: str) -> Dict[str, Any]:
-        return self._get(f"/workspaces/{workspace_id}").json()
+    # Legacy alias
+    def bootstrap_workspace(self, created_by: str, name: str = "", **kwargs: Any) -> Dict[str, Any]:
+        return self.create_workspace(name=name or "Workspace", created_by=created_by)
+
+    def list_members(self, workspace_id: str) -> Dict[str, Any]:
+        """GET /workspaces/{workspace_id}/members"""
+        return self._get(f"/workspaces/{workspace_id}/members").json()
+
+    # ------------------------------------------------------------------
+    # Sessions
+    # ------------------------------------------------------------------
+
+    def create_session(
+        self,
+        workspace_id: str,
+        goal: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        """
+        POST /sessions/
+        space_id = workspace_id (Commons resolves workspace from token;
+        body space_id selects sub-space, defaults to workspace itself).
+        """
+        return self._post("/sessions/", {
+            "space_id": workspace_id,
+            "title": title or goal or "",
+        }).json()
+
+    # Legacy alias
+    def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
+        return self.create_session(workspace_id=space_id, title=title)
+
+    def post_message(
+        self,
+        session_id: str,
+        content: str,
+        role: str = "Contributor",
+        provider: str = "human",
+        model: Optional[str] = None,
+        message_type: str = "comment",
+    ) -> Dict[str, Any]:
+        """
+        POST /sessions/{session_id}/messages
+        GW-03: principal_id NOT in payload — resolved from token server-side.
+        RED-01: content scanned server-side before storage.
+        """
+        return self._post(f"/sessions/{session_id}/messages", {
+            "role": role,
+            "content": content,
+            "provider": provider,
+            "model": model,
+            "message_type": message_type,
+        }).json()
+
+    def list_session_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        """GET /sessions/{session_id}/messages"""
+        return self._get(f"/sessions/{session_id}/messages").json()
+
+    # Legacy alias
+    def list_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        return self.list_session_messages(session_id)
+
+    def checkpoint_publish(self, session_id: str) -> Dict[str, Any]:
+        """POST /sessions/{session_id}/checkpoints/publish"""
+        return self._post(f"/sessions/{session_id}/checkpoints/publish", {}).json()
+
+    # ------------------------------------------------------------------
+    # Audit export (external verification)
+    # ------------------------------------------------------------------
+
+    def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
+        """
+        GET /audit/chain/{session_id}
+        Portable EPACK chain for external verification via tek-audit CLI.
+        """
+        return self._get(f"/audit/chain/{session_id}").json()
+
+    def audit_export_keys(self) -> Dict[str, Any]:
+        """
+        GET /audit/keys
+        Public key registry — NO private key material.
+        Safe to share with external auditors.
+        """
+        return self._get("/audit/keys").json()
