@@ -22,14 +22,49 @@ import streamlit as st
 
 from imaginairium.api_client import CommonsClient
 
-# Resolve Commons URL: env var wins over hardcoded localhost.
-# Render sets IMAGINAIRIUM_COMMONS_URL; COMMONS_PUBLIC_URL is a fallback.
+# ---------------------------------------------------------------------------
+# Env-aware defaults
+# ---------------------------------------------------------------------------
 _DEFAULT_COMMONS_URL = (
     os.environ.get("IMAGINAIRIUM_COMMONS_URL")
     or os.environ.get("COMMONS_PUBLIC_URL")
     or "http://127.0.0.1:8000"
 )
 
+_is_localhost = lambda url: not url or "127.0.0.1" in url or "localhost" in url
+
+
+# ---------------------------------------------------------------------------
+# Staging helpers — Streamlit 1.30+ forbids writing to a session_state key
+# that is already bound to a rendered widget.  We stage new values under a
+# "_stage_*" key and flush them BEFORE the widgets are instantiated each run.
+# ---------------------------------------------------------------------------
+
+def _flush_staged() -> None:
+    """Apply any staged ID updates before widgets render."""
+    for field in ("workspace_id", "session_id", "token", "base_url"):
+        stage_key = f"_stage_{field}"
+        if stage_key in st.session_state:
+            st.session_state[field] = st.session_state.pop(stage_key)
+
+    # Also override localhost URL with env var if applicable
+    if _is_localhost(st.session_state.get("base_url")) and not _is_localhost(_DEFAULT_COMMONS_URL):
+        st.session_state["base_url"] = _DEFAULT_COMMONS_URL
+
+
+def _stage(field: str, value: Any) -> None:
+    """Stage a value to be written to session state on the next rerun."""
+    if value:
+        st.session_state[f"_stage_{field}"] = value
+
+
+# Flush before any widget renders
+_flush_staged()
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def _get_client() -> CommonsClient:
     base_url = st.session_state.get("base_url") or _DEFAULT_COMMONS_URL
@@ -43,15 +78,8 @@ def _render_response(title: str, data: Dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Session state initialization — runs once per session.
-# Ensures env-var URL wins even if Streamlit has cached "localhost" in session state.
-# This must run BEFORE any st.text_input with key="base_url" renders.
+# Page layout
 # ---------------------------------------------------------------------------
-_is_localhost = lambda url: not url or "127.0.0.1" in url or "localhost" in url
-
-if _is_localhost(st.session_state.get("base_url")) and not _is_localhost(_DEFAULT_COMMONS_URL):
-    st.session_state["base_url"] = _DEFAULT_COMMONS_URL
-
 
 st.set_page_config(page_title="ImaginAIrium — Governed Co-Creation", layout="wide")
 st.title("ImaginAIrium")
@@ -60,12 +88,12 @@ st.caption("MVP vertical slice: Workspaces → Sessions → Send & Checkpoint �
 
 with st.sidebar:
     st.subheader("Connection")
-    st.text_input("Commons API base URL", key="base_url", value=st.session_state.get("base_url", _DEFAULT_COMMONS_URL))
-    st.text_input("Bearer token", key="token", type="password", value=st.session_state.get("token", ""))
+    st.text_input("Commons API base URL", key="base_url")
+    st.text_input("Bearer token", key="token", type="password")
     st.divider()
     st.subheader("Active IDs")
-    st.text_input("Workspace ID", key="workspace_id", value=st.session_state.get("workspace_id", ""))
-    st.text_input("Session ID", key="session_id", value=st.session_state.get("session_id", ""))
+    st.text_input("Workspace ID", key="workspace_id")
+    st.text_input("Session ID", key="session_id")
 
 
 tab_ws, tab_session, tab_audit = st.tabs(["Workspaces", "Session", "Audit"])
@@ -89,12 +117,13 @@ with tab_ws:
             try:
                 client = _get_client()
                 res = client.create_workspace(name=ws_name, created_by=created_by)
-                st.session_state.workspace_id = res.get("workspace_id") or st.session_state.get("workspace_id", "")
-                # commons may return a token for the creator in some configurations
+                # Stage — never write directly to widget-bound keys
+                _stage("workspace_id", res.get("workspace_id"))
                 maybe_token = res.get("workspace_token") or res.get("token") or res.get("bearer_token")
                 if maybe_token and not st.session_state.get("token"):
-                    st.session_state.token = maybe_token
+                    _stage("token", maybe_token)
                 _render_response("Workspace created", res)
+                st.rerun()
             except Exception as e:
                 st.error(str(e))
 
@@ -127,8 +156,9 @@ with tab_session:
             try:
                 client = _get_client()
                 res = client.create_session(workspace_id=ws_id, goal=goal)
-                st.session_state.session_id = res.get("session_id") or st.session_state.get("session_id", "")
+                _stage("session_id", res.get("session_id"))
                 _render_response("Session created", res)
+                st.rerun()
             except Exception as e:
                 st.error(str(e))
 
@@ -223,3 +253,4 @@ python3 tek-audit/verify_chain.py chain.json keys.json
 """,
             language="bash",
         )
+
