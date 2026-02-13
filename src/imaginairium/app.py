@@ -11,6 +11,9 @@ Run:
      cd workspace/imaginairium
      streamlit run src/imaginairium/app.py
 """
+import io
+import zipfile
+from datetime import datetime, timezone
 
 from __future__ import annotations
 
@@ -297,7 +300,57 @@ Each role should be held by a **different principal** (different tokens).
                             st.caption("No messages yet.")
                     except Exception as e:
                         st.error(str(e))
+def _audit_report_text(session_id: str, chain: Dict[str, Any], keys: Dict[str, Any]) -> str:
+    blocks = chain.get("blocks", []) or []
+    signer_set = sorted({b.get("signer") for b in blocks if b.get("signer")})
+    signed_count = sum(1 for b in blocks if b.get("signature"))
+    unsigned_count = len(blocks) - signed_count
 
+    # Keys registry shape can vary; try to estimate counts safely
+    key_signers = list(keys.keys()) if isinstance(keys, dict) else []
+    key_signer_count = len(key_signers)
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    return "\n".join([
+        "TEK Audit Bundle Report",
+        "=" * 72,
+        f"Session ID:         {session_id}",
+        f"Generated (UTC):    {now}",
+        "",
+        "Chain summary",
+        "-" * 72,
+        f"Blocks:             {len(blocks)}",
+        f"Signed blocks:      {signed_count}",
+        f"Unsigned blocks:    {unsigned_count}",
+        f"Distinct signers:   {len(signer_set)}",
+        f"Signer set:         {', '.join(signer_set) if signer_set else '(none)'}",
+        "",
+        "Key registry summary",
+        "-" * 72,
+        f"Signer entries:     {key_signer_count}",
+        "",
+        "How to verify",
+        "-" * 72,
+        "1) Unzip this bundle",
+        "2) Run:",
+        "   python3 tek-audit/verify_chain.py chain.json keys.json",
+        "",
+        "Notes",
+        "-" * 72,
+        "- This report does NOT prove validator logic correctness.",
+        "- It proves integrity/signature structure for the exported chain + keys.",
+        "",
+    ])
+
+
+def _make_audit_bundle_zip(session_id: str, chain: Dict[str, Any], keys: Dict[str, Any]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("chain.json", json.dumps(chain, indent=2, sort_keys=True))
+        z.writestr("keys.json", json.dumps(keys, indent=2, sort_keys=True))
+        z.writestr("audit_report.txt", _audit_report_text(session_id, chain, keys))
+    return buf.getvalue()
 
 # =========================
 # Audit
