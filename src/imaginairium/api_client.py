@@ -1,18 +1,3 @@
-"""
-imaginairium/api_client.py — HTTP client for the Commons (M3) service.
-
-Interface contract:
-  - GW-03: Principal identity NEVER sent in request body. Token-only.
-  - Auth: Bearer token always in Authorization header.
-  - All identity is resolved server-side from the token.
-
-Mismatches fixed in this revision:
-  1. Constructor: CommonsClient(base_url, bearer_token) — no Config dataclass
-  2. create_workspace(name, created_by)  → POST /workspaces/
-  3. create_session(workspace_id, goal)  → POST /sessions/  (space_id = workspace_id)
-  4. post_message(..., content, role)    → role defaults to "Contributor"
-  5. list_session_messages()             → alias for list_messages()
-"""
 from __future__ import annotations
 
 import os
@@ -182,4 +167,3 @@ class CommonsClient:
         Safe to share with external auditors.
         """
         return self._get("/audit/keys").json()
-
