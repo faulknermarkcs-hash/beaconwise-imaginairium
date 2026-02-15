@@ -1,0 +1,5 @@
+[
+  "tests/test_app_compiles.py::test_streamlit_app_compiles",
+  "tests/test_smoke.py::test_import_streamlit_app_module",
+  "tests/test_smoke.py::test_streamlit_app_source_compiles"
+]
