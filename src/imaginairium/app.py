@@ -343,7 +343,12 @@ def _find_commons_demo_bundle_py() -> Optional[Path]:
             (repo_root / ".." / "imaginairium-commons"),
             (repo_root / ".." / "imaginairium-commons-main"),
             (repo_root / ".." / "imaginairium-commons-main-GOAT-patched"),
+            (repo_root / ".." / "imaginairium-commons-main-GOAT-patched-v17"),
             (repo_root / "imaginairium-commons"),
+            (repo_root / "imaginairium-commons-main-GOAT-patched-v17"),
+            # Render: repos cloned side-by-side under /opt/render/project/src
+            (Path("/opt/render/project/src") / "imaginairium-commons"),
+            (Path("/opt/render/project/src") / "imaginairium-commons-main-GOAT-patched-v17"),
         ]
     )
 
@@ -632,32 +637,14 @@ def _load_messages(client: CommonsClient) -> None:
 
 def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # --- Commons Security Posture (server TE-CL; tamper-evident) ---
-    
     sec = _fetch_server_security_status(client)
     if sec and sec.get("degraded"):
         st.error("**Security degraded (Commons)** — rate limiting or other hardening is disabled in production. This was recorded in the server TE-CL ledger.")
-        b1, b2 = st.columns([1.0, 2.2])
-        with b1:
-            if st.button("View server security ledger", use_container_width=True):
-                st.session_state["_open_transparency"] = True
-                st.session_state["_tecl_src"] = "Server security ledger"
-                st.session_state["_tecl_only_security"] = True
-        with b2:
-            st.caption("This button jumps to the Transparency panel and filters to SECURITY_* events from the Commons server ledger.")
         with st.expander("View server TE-CL security timeline"):
             for ev in (sec.get("events") or [])[:50]:
                 st.write({k: ev.get(k) for k in ("ts","event_type","details","event_hash","prev_event_hash","signature")})
     elif sec and (sec.get("warnings") or []):
         st.warning("**Security warning (Commons)** — review server TE-CL ledger for details.")
-        b1, b2 = st.columns([1.0, 2.2])
-        with b1:
-            if st.button("View server security ledger", use_container_width=True):
-                st.session_state["_open_transparency"] = True
-                st.session_state["_tecl_src"] = "Server security ledger"
-                st.session_state["_tecl_only_security"] = True
-        with b2:
-            st.caption("Filters to SECURITY_* events from the Commons server ledger.")
-
 
     # --- Governance Confidence Banner (derived; non-authoritative) ---
     sid0 = (st.session_state.get("session_id") or "").strip()
@@ -735,7 +722,6 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
 
     if send or evidence_only or alt:
         sid = (st.session_state.get("session_id") or "").strip()
-        server_ledger_id = os.getenv("COMMONS_TECL_SERVER_LEDGER_ID", "__commons_server__")
         if not sid:
             st.error("Create or set a session_id first.")
         elif not prompt.strip():
@@ -764,16 +750,15 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                 st.error(str(e))
 
     # Transparency drawer (progressive disclosure)
-    with st.expander("Transparency panel (provider rotation, retries/failover, governance events)", expanded=bool(st.session_state.get("_open_transparency", False))):
+    with st.expander("Transparency panel (provider rotation, retries/failover, governance events)", expanded=False):
         st.caption("Live governance timeline from TEK’s TE-CL stage-event ledger (hash-chained; optionally signed).")
         sid = (st.session_state.get("session_id") or "").strip()
-        server_ledger_id = os.getenv("COMMONS_TECL_SERVER_LEDGER_ID", "__commons_server__")
-        if not sid and st.session_state.get("_tecl_src") != "Server security ledger":
+        if not sid:
             st.info("Set a session_id to view governance events.")
         else:
             top = st.columns([1.3, 1.0, 1.0, 1.0])
             with top[0]:
-                source = st.selectbox("Event source", ["Auto (Commons → local file)", "Commons endpoint", "Local file", "Server security ledger"], index=0, key="_tecl_src")
+                source = st.selectbox("Event source", ["Auto (Commons → local file)", "Commons endpoint", "Local file"], index=0, key="_tecl_src")
             with top[1]:
                 limit = st.number_input("Rows", min_value=50, max_value=2000, value=250, step=50, key="_tecl_limit")
             with top[2]:
@@ -790,15 +775,14 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
 
             if source.startswith("Auto") or source == "Commons endpoint":
                 try:
-                    target_id = server_ledger_id if source == "Server security ledger" else sid
-                    data = client.get_tecl_events(target_id, limit=int(limit))
+                    data = client.get_tecl_events(sid, limit=int(limit))
                 except Exception as e:
                     if source == "Commons endpoint":
                         err = str(e)
                     else:
                         data = None
 
-            if data is None and (source.startswith("Auto") or source == "Local file") and source != "Server security ledger":
+            if data is None and (source.startswith("Auto") or source == "Local file"):
                 data = _read_tecl_events_local(sid, limit=int(limit))
 
             if err:
@@ -837,9 +821,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     })
 
                 # Filters
-                f0, f1, f2, f3 = st.columns([1.0, 1.2, 1.2, 1.6])
-                with f0:
-                    only_security = st.toggle("Only SECURITY_*", value=bool(st.session_state.get("_tecl_only_security", False)), key="_tecl_only_security")
+                f1, f2, f3 = st.columns([1.2, 1.2, 1.6])
                 with f1:
                     only_resilience = st.toggle("Only retries/failovers", value=True, key="_tecl_only_res")
                 with f2:
@@ -848,8 +830,6 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     stage_query = st.text_input("Filter stage contains", value="", key="_tecl_stage_q")
 
                 view = rows
-                if only_security:
-                    view = [r for r in view if (str(r.get("stage","")).upper().startswith("SECURITY") or "SECURITY" in (r.get("stage") or "").upper() or "SECURITY" in (r.get("flags") or "").upper())]
                 if only_resilience:
                     view = [r for r in view if (r.get("retry_attempts") not in (None, 0, "") or r.get("failover"))]
                 if stage_query.strip():
@@ -868,9 +848,6 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
 
                 with st.expander("Raw TE-CL events (JSON)", expanded=False):
                     st.code(_json(events[-25:]), language="json")
-
-                # Reset one-shot jump flag
-                st.session_state["_open_transparency"] = False
 
 
     # Conversation history (expanders)
