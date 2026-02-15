@@ -167,3 +167,31 @@ class CommonsClient:
         Safe to share with external auditors.
         """
         return self._get("/audit/keys").json()
+
+
+    # ------------------------------------------------------------------
+    # TE-CL convenience endpoints (UI)
+    # ------------------------------------------------------------------
+
+    def get_tecl_events(self, epack_id: str, limit: int = 200) -> Dict[str, Any]:
+        """Fetch recent TE-CL stage events for an EPACK id (UI convenience, not audit-grade verification)."""
+        url = f"{self._base}/tecl/events/{epack_id}"
+        r = requests.get(url, headers=self._headers(), params={"limit": limit}, timeout=20)
+        if r.status_code != 200:
+            raise CommonsError(f"TE-CL events fetch failed: {r.status_code} {r.text}")
+        return r.json()
+
+
+    def get_tecl_bundle(self, epack_id: str) -> bytes:
+        """Download TE-CL artifacts ZIP for an EPACK id (UI convenience)."""
+        url = f"{self._base}/tecl/bundle/{epack_id}"
+        r = requests.get(url, headers=self._headers(), timeout=40)
+        if r.status_code != 200:
+            raise CommonsError(f"TE-CL bundle fetch failed: {r.status_code} {r.text}")
+        return r.content
+
+
+    def get_auditor_bundle(self, session_id: str) -> bytes:
+        """Download a full auditor bundle ZIP in a single call."""
+        r = self._get(f"/audit/bundle/{session_id}")
+        return r.content
