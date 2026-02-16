@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional
 
 import streamlit as st
 
-from .api_client import CommonsClient, CommonsError
+from imaginairium.api_client import CommonsClient, CommonsError
 
 
 # ---------------------------------------------------------------------------
