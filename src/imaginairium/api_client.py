@@ -21,24 +21,30 @@ class ClientConfig:
 class CommonsClient:
     def __init__(
         self,
-        base_url: Optional[str] = None,
-        bearer_token: Optional[str] = None,
-        # Legacy: CommonsClient(config=ClientConfig(...))
-        config: Any = None,
-    ):
-        if config is not None:
-            self._base = getattr(config, "base_url", "").rstrip("/")
-            self._token = getattr(config, "token", "")
-        else:
-            self._base = (base_url or os.environ.get("IMAGINAIRIUM_COMMONS_URL", "http://127.0.0.1:8000")).rstrip("/")
-            self._token = bearer_token or os.environ.get("IMAGINAIRIUM_API_TOKEN", "")
+        base_url: str,
+        bearer_token: str = "",
+        timeout_s: int = 20,
+    ) -> None:
+        self._base = base_url.rstrip("/")
+        self._token = bearer_token or ""
+        self._timeout = timeout_s
 
     # ------------------------------------------------------------------
-    # Internal helpers
+    # Internal HTTP helpers
     # ------------------------------------------------------------------
 
     def _headers(self) -> Dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
+        """Return headers for authenticated requests.
+
+        IMPORTANT: Do NOT send an Authorization header when token is empty.
+        Some gateways treat an empty Bearer token as an explicit (invalid) token
+        and will reject even endpoints intended to be unauthenticated (bootstrap).
+        """
+        h: Dict[str, str] = {}
+        tok = (self._token or "").strip()
+        if tok:
+            h["Authorization"] = f"Bearer {tok}"
+        return h
 
     def _url(self, path: str) -> str:
         return f"{self._base}{path}"
@@ -47,17 +53,24 @@ class CommonsClient:
         try:
             detail = r.json()
         except Exception:
-            detail = r.text
+            detail = {"detail": r.text}
         raise CommonsError(f"HTTP {r.status_code}: {detail}")
 
     def _get(self, path: str) -> requests.Response:
-        r = requests.get(self._url(path), headers=self._headers(), timeout=20)
+        r = requests.get(self._url(path), headers=self._headers(), timeout=self._timeout)
         if r.status_code >= 400:
             self._raise(r)
         return r
 
     def _post(self, path: str, payload: Dict[str, Any]) -> requests.Response:
-        r = requests.post(self._url(path), headers=self._headers(), json=payload, timeout=20)
+        r = requests.post(self._url(path), headers=self._headers(), json=payload, timeout=self._timeout)
+        if r.status_code >= 400:
+            self._raise(r)
+        return r
+
+    def _post_noauth(self, path: str, payload: Dict[str, Any]) -> requests.Response:
+        """POST without authentication headers (for bootstrap endpoints)."""
+        r = requests.post(self._url(path), json=payload, timeout=self._timeout)
         if r.status_code >= 400:
             self._raise(r)
         return r
@@ -74,6 +87,7 @@ class CommonsClient:
     ) -> Dict[str, Any]:
         """
         POST /workspaces/
+
         Bootstrap endpoint: no prior token required.
         Server issues a scoped token for the creator.
         GW-03: created_by accepted here ONLY because no token exists yet.
@@ -81,15 +95,14 @@ class CommonsClient:
         payload: Dict[str, Any] = {"name": name, "created_by": created_by}
         if policy:
             payload["policy"] = policy
-        return self._post("/workspaces/", payload).json()
+        return self._post_noauth("/workspaces/", payload).json()
 
     # Legacy alias
     def bootstrap_workspace(self, created_by: str, name: str = "", **kwargs: Any) -> Dict[str, Any]:
-        return self.create_workspace(name=name or "Workspace", created_by=created_by)
+        return self.create_workspace(name=name or "Workspace", created_by=created_by, **kwargs)
 
-    def list_members(self, workspace_id: str) -> Dict[str, Any]:
-        """GET /workspaces/{workspace_id}/members"""
-        return self._get(f"/workspaces/{workspace_id}/members").json()
+    def list_workspaces(self) -> List[Dict[str, Any]]:
+        return self._get("/workspaces/").json()
 
     # ------------------------------------------------------------------
     # Sessions
@@ -98,100 +111,77 @@ class CommonsClient:
     def create_session(
         self,
         workspace_id: str,
-        goal: str = "",
+        goal: str,
         title: str = "",
     ) -> Dict[str, Any]:
-        """
-        POST /sessions/
-        space_id = workspace_id (Commons resolves workspace from token;
-        body space_id selects sub-space, defaults to workspace itself).
-        """
-        return self._post("/sessions/", {
-            "space_id": workspace_id,
-            "title": title or goal or "",
-        }).json()
+        payload: Dict[str, Any] = {"workspace_id": workspace_id, "goal": goal}
+        if title:
+            payload["title"] = title
+        return self._post("/sessions/", payload).json()
 
     # Legacy alias
     def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
-        return self.create_session(workspace_id=space_id, title=title)
+        # Server accepts either goal/title depending on version.
+        # Use a safe default goal.
+        return self.create_session(workspace_id=space_id, goal="governed session", title=title or "Session")
+
+    def get_session(self, session_id: str) -> Dict[str, Any]:
+        return self._get(f"/sessions/{session_id}").json()
+
+    def list_sessions(self, workspace_id: str) -> List[Dict[str, Any]]:
+        return self._get(f"/workspaces/{workspace_id}/sessions").json()
+
+    # ------------------------------------------------------------------
+    # Messages / Turns
+    # ------------------------------------------------------------------
 
     def post_message(
         self,
         session_id: str,
+        role: str,
+        mtype: str,
         content: str,
-        role: str = "Contributor",
-        provider: str = "human",
-        model: Optional[str] = None,
-        message_type: str = "comment",
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        POST /sessions/{session_id}/messages
-        GW-03: principal_id NOT in payload — resolved from token server-side.
-        RED-01: content scanned server-side before storage.
-        """
-        return self._post(f"/sessions/{session_id}/messages", {
+        payload: Dict[str, Any] = {
+            "session_id": session_id,
             "role": role,
+            "type": mtype,
             "content": content,
-            "provider": provider,
-            "model": model,
-            "message_type": message_type,
-        }).json()
+        }
+        if metadata:
+            payload["metadata"] = metadata
+        return self._post("/messages/", payload).json()
 
-    def list_session_messages(self, session_id: str) -> List[Dict[str, Any]]:
-        """GET /sessions/{session_id}/messages"""
-        return self._get(f"/sessions/{session_id}/messages").json()
-
-    # Legacy alias
-    def list_messages(self, session_id: str) -> List[Dict[str, Any]]:
-        return self.list_session_messages(session_id)
-
-    def checkpoint_publish(self, session_id: str) -> Dict[str, Any]:
-        """POST /sessions/{session_id}/checkpoints/publish"""
-        return self._post(f"/sessions/{session_id}/checkpoints/publish", {}).json()
-
-    # ------------------------------------------------------------------
-    # Audit export (external verification)
-    # ------------------------------------------------------------------
-
-    def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
-        """
-        GET /audit/chain/{session_id}
-        Portable EPACK chain for external verification via tek-audit CLI.
-        """
-        return self._get(f"/audit/chain/{session_id}").json()
-
-    def audit_export_keys(self) -> Dict[str, Any]:
-        """
-        GET /audit/keys
-        Public key registry — NO private key material.
-        Safe to share with external auditors.
-        """
-        return self._get("/audit/keys").json()
+    def run_governed_turn(
+        self,
+        session_id: str,
+        user_input: str,
+        role: str = "Contributor",
+        mtype: str = "comment",
+        governance_mode: str = "Balanced",
+        record_audit_trail: bool = True,
+        require_human_finalization: bool = True,
+        deterministic_mode: bool = False,
+        deterministic_seed: str = "demo-seed",
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "session_id": session_id,
+            "input": user_input,
+            "role": role,
+            "type": mtype,
+            "governance_mode": governance_mode,
+            "record_audit_trail": record_audit_trail,
+            "require_human_finalization": require_human_finalization,
+            "deterministic_mode": deterministic_mode,
+            "deterministic_seed": deterministic_seed,
+        }
+        return self._post("/turns/run", payload).json()
 
 
-    # ------------------------------------------------------------------
-    # TE-CL convenience endpoints (UI)
-    # ------------------------------------------------------------------
-
-    def get_tecl_events(self, epack_id: str, limit: int = 200) -> Dict[str, Any]:
-        """Fetch recent TE-CL stage events for an EPACK id (UI convenience, not audit-grade verification)."""
-        url = f"{self._base}/tecl/events/{epack_id}"
-        r = requests.get(url, headers=self._headers(), params={"limit": limit}, timeout=20)
-        if r.status_code != 200:
-            raise CommonsError(f"TE-CL events fetch failed: {r.status_code} {r.text}")
-        return r.json()
-
-
-    def get_tecl_bundle(self, epack_id: str) -> bytes:
-        """Download TE-CL artifacts ZIP for an EPACK id (UI convenience)."""
-        url = f"{self._base}/tecl/bundle/{epack_id}"
-        r = requests.get(url, headers=self._headers(), timeout=40)
-        if r.status_code != 200:
-            raise CommonsError(f"TE-CL bundle fetch failed: {r.status_code} {r.text}")
-        return r.content
-
-
-    def get_auditor_bundle(self, session_id: str) -> bytes:
-        """Download a full auditor bundle ZIP in a single call."""
-        r = self._get(f"/audit/bundle/{session_id}")
-        return r.content
+def client_from_env() -> CommonsClient:
+    base = os.environ.get("COMMONS_URL", "").strip()
+    tok = os.environ.get("COMMONS_TOKEN", "").strip()
+    if not base:
+        raise CommonsError("COMMONS_URL is not set")
+    return CommonsClient(base_url=base, bearer_token=tok)
