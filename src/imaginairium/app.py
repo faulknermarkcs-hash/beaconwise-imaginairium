@@ -469,8 +469,8 @@ def render_sidebar() -> Dict[str, Any]:
             unsafe_allow_html=True,
         )
 
-    # No key= on these inputs — value= will reflect canonical state on every rerun
-    # We read them back via st.session_state using their auto-generated label keys
+    # No key= on connection inputs — value= reflects canonical state after every rerun.
+    # We capture the returned value (what user currently sees/typed) into staging vars.
     _url_val = st.sidebar.text_input("Commons URL",
         value=st.session_state.get("base_url", _DEFAULT_COMMONS_URL))
     _ws_val  = st.sidebar.text_input("Workspace name / ID",
@@ -479,23 +479,27 @@ def render_sidebar() -> Dict[str, Any]:
     _tok_val = st.sidebar.text_input("API Token",
         value=st.session_state.get("token",""), type="password",
         help="Filled automatically after Bootstrap. Paste manually if you have an existing token.")
+    # Persist staging so button callbacks always read latest typed value
+    st.session_state["_staged_url"] = _url_val
+    st.session_state["_staged_ws"]  = _ws_val
+    st.session_state["_staged_tok"] = _tok_val
 
     col1, col2 = st.sidebar.columns(2)
     with col1:
         if st.button("Bootstrap", use_container_width=True, type="primary",
                      help="Create a new workspace — no token required"):
             try:
-                ws_name = _ws_val.strip() or "Workspace"
-                base = (_url_val.strip() or _DEFAULT_COMMONS_URL).rstrip("/")
+                ws_name = st.session_state.get("_staged_ws", _ws_val).strip() or "Workspace"
+                base = (st.session_state.get("_staged_url", _url_val).strip() or _DEFAULT_COMMONS_URL).rstrip("/")
                 _do_bootstrap(base, ws_name)
             except Exception as exc:
                 st.sidebar.error(str(exc))
     with col2:
         if st.button("Apply", use_container_width=True,
                      help="Connect with an existing token"):
-            st.session_state["base_url"]     = _url_val.strip() or _DEFAULT_COMMONS_URL
-            st.session_state["token"]        = _tok_val.strip()
-            st.session_state["workspace_id"] = _ws_val.strip()
+            st.session_state["base_url"]     = st.session_state.get("_staged_url", _url_val).strip() or _DEFAULT_COMMONS_URL
+            st.session_state["token"]        = st.session_state.get("_staged_tok", _tok_val).strip()
+            st.session_state["workspace_id"] = st.session_state.get("_staged_ws",  _ws_val).strip()
             st.rerun()
 
     st.sidebar.divider()
@@ -963,8 +967,10 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     for i, m in enumerate(msgs):
         role = m.get("role") or "Message"
         mtype = m.get("message_type") or m.get("type") or "comment"
-        ts = m.get("ts") or m.get("timestamp") or ""
-        label = f"{i+1}. {role} · {mtype} · {ts}".strip()
+        ts = m.get("created_at") or m.get("ts") or m.get("timestamp") or ""
+        ts_short = ts[:19].replace("T", " ") if ts else ""
+        content_preview = (m.get("content") or "")[:60].replace("\n", " ")
+        label = f"{i+1}. {role} · {mtype} · {ts_short}  {content_preview}"
         with st.expander(label, expanded=False):
             st.write(m.get("content") or "")
             # “Why this answer?” and “What changed?” (if provided by backend)
@@ -1003,7 +1009,7 @@ def render_audit_export(client: CommonsClient) -> None:
     if export:
         try:
             chain = client.audit_export_chain(session_id=sid)
-            keys = client.audit_export_keys(session_id=sid)
+            keys = client.audit_export_keys()
             st.session_state["last_chain_export"] = chain
             st.session_state["last_keys_export"] = keys
             summary = _summarize_chain(chain)
