@@ -141,20 +141,10 @@ def _ensure_state_defaults() -> None:
     st.session_state.setdefault("ui_show_changes", True)
 
 def _get_client() -> CommonsClient:
-    # Always read live sidebar values first — no need to click Apply
-    base_url = (
-        st.session_state.get("_url_in")
-        or st.session_state.get("base_url")
-        or _DEFAULT_COMMONS_URL
-    ).rstrip("/")
-    token = (
-        st.session_state.get("_tok_in")
-        or st.session_state.get("token")
-        or ""
-    ).strip()
-    # Keep session_state in sync
-    st.session_state["base_url"] = base_url
-    st.session_state["token"] = token
+    # Read from stored session state only — widget keys (_tok_in etc.) are
+    # updated by Apply/Bootstrap buttons, not read here.
+    base_url = (st.session_state.get("base_url") or _DEFAULT_COMMONS_URL).rstrip("/")
+    token = (st.session_state.get("token") or "").strip()
     return CommonsClient(base_url=base_url, bearer_token=token)
 
 def _summarize_chain(chain: Dict[str, Any]) -> Dict[str, Any]:
@@ -437,101 +427,134 @@ def render_context_bar() -> None:
     )
     st.divider()
 
+def _do_bootstrap(base: str, ws_name: str) -> None:
+    """Bootstrap a new workspace — no auth required (GW-03)."""
+    import requests as _req
+    resp = _req.post(f"{base}/workspaces/", json={"name": ws_name, "created_by": ws_name}, timeout=20)
+    if resp.status_code >= 400:
+        st.sidebar.error(f"Bootstrap failed {resp.status_code}: {resp.text[:200]}")
+        return
+    data = resp.json()
+    new_token = (
+        data.get("workspace_token") or data.get("token")
+        or data.get("api_token") or data.get("access_token") or ""
+    )
+    ws_id = str(data.get("workspace_id") or data.get("id") or ws_name)
+    if not new_token:
+        st.sidebar.warning(f"Workspace created ({ws_id}) but no token returned. Keys: {list(data.keys())}")
+        return
+    # Write both canonical state and widget keys so Streamlit reflects immediately
+    st.session_state.update({
+        "token": new_token, "_tok_in": new_token,
+        "base_url": base,   "_url_in": base,
+        "workspace_id": ws_id, "_ws_in": ws_id,
+    })
+    st.rerun()
+
+
 def render_sidebar() -> Dict[str, Any]:
-    st.sidebar.header("Connection")
+    # ── QUICK START ──────────────────────────────────────────────────────────
+    # Connection status indicator
+    has_token = bool((st.session_state.get("token") or "").strip())
+    has_ws    = bool((st.session_state.get("workspace_id") or "").strip())
+    if has_token and has_ws:
+        st.sidebar.markdown(
+            '<div style="padding:6px 10px;border-radius:6px;background:#1a3a1a;'
+            'color:#2ecc71;font-size:0.82em;margin-bottom:8px;">● Connected</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.sidebar.markdown(
+            '<div style="padding:6px 10px;border-radius:6px;background:#3a1a1a;'
+            'color:#e74c3c;font-size:0.82em;margin-bottom:8px;">● Not connected — Bootstrap or Apply below</div>',
+            unsafe_allow_html=True,
+        )
+
     st.sidebar.text_input("Commons URL", value=st.session_state["base_url"], key="_url_in")
-    st.sidebar.text_input("API Token", value=st.session_state["token"], type="password", key="_tok_in")
-    st.sidebar.text_input("Workspace ID", value=st.session_state["workspace_id"], key="_ws_in")
+    st.sidebar.text_input("Workspace name / ID", value=st.session_state.get("workspace_id",""), key="_ws_in",
+        help="For Bootstrap: the name you want. For Apply: an existing workspace UUID.")
+    st.sidebar.text_input("API Token", value=st.session_state.get("token",""), type="password", key="_tok_in",
+        help="Filled automatically after Bootstrap. Paste manually if you have an existing token.")
 
     col1, col2 = st.sidebar.columns(2)
     with col1:
-        if st.button("Apply connection", use_container_width=True):
-            st.session_state["base_url"] = st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL
-            st.session_state["token"] = st.session_state["_tok_in"].strip()
-            st.session_state["workspace_id"] = st.session_state["_ws_in"].strip()
-            st.rerun()
-    with col2:
-        if st.button("Bootstrap workspace", use_container_width=True):
+        if st.button("Bootstrap", use_container_width=True, type="primary",
+                     help="Create a new workspace — no token required"):
             try:
                 ws_name = st.session_state["_ws_in"].strip() or "Workspace"
-                # Bootstrap uses no auth (GW-03) — creates workspace, returns token
-                import requests as _req
                 base = (st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL).rstrip("/")
-                resp = _req.post(f"{base}/workspaces/", json={"name": ws_name, "created_by": ws_name}, timeout=20)
-                if resp.status_code >= 400:
-                    st.sidebar.error(f"Bootstrap failed: HTTP {resp.status_code} {resp.text[:200]}")
-                else:
-                    data = resp.json()
-                    # Commons returns "workspace_token" (M3 capability token)
-                    new_token = (
-                        data.get("workspace_token")
-                        or data.get("token")
-                        or data.get("api_token")
-                        or data.get("access_token")
-                        or ""
-                    )
-                    ws_id = data.get("workspace_id") or data.get("id") or ws_name
-                    if new_token:
-                        st.session_state["token"] = new_token
-                        st.session_state["base_url"] = base
-                    if ws_id:
-                        st.session_state["workspace_id"] = str(ws_id)
-                    if new_token:
-                        st.sidebar.success(f"✓ Workspace created. Token stored. ID: {ws_id}")
-                        st.sidebar.info("Copy your token from the API Token field now — it cannot be recovered after a server restart.")
-                    else:
-                        st.sidebar.warning(f"Workspace created (ID: {ws_id}) but no token returned. Response: {list(data.keys())}")
+                _do_bootstrap(base, ws_name)
             except Exception as exc:
                 st.sidebar.error(str(exc))
+    with col2:
+        if st.button("Apply", use_container_width=True,
+                     help="Connect with an existing token"):
+            st.session_state["base_url"]     = st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL
+            st.session_state["token"]        = st.session_state["_tok_in"].strip()
+            st.session_state["workspace_id"] = st.session_state["_ws_in"].strip()
+            st.rerun()
 
-    # Always sync workspace_id from live input
-    st.session_state["workspace_id"] = st.session_state.get("_ws_in", st.session_state.get("workspace_id", ""))
+    st.sidebar.divider()
 
-    st.sidebar.header("Governance Controls")
-    st.session_state["governance_mode"] = st.sidebar.selectbox("Governance mode", ["Strict","Balanced","Fast"], index=["Strict","Balanced","Fast"].index(st.session_state.get("governance_mode","Balanced")))
-    st.session_state["audit_recording"] = st.sidebar.toggle("Record audit trail (EPACK)", value=st.session_state.get("audit_recording", True))
-    st.session_state["human_finalization_required"] = st.sidebar.toggle("Require human finalization", value=st.session_state.get("human_finalization_required", True))
+    # ── GOVERNANCE ───────────────────────────────────────────────────────────
+    with st.sidebar.expander("⚙️ Governance", expanded=True):
+        st.session_state["governance_mode"] = st.selectbox(
+            "Mode", ["Strict","Balanced","Fast"],
+            index=["Strict","Balanced","Fast"].index(st.session_state.get("governance_mode","Balanced")),
+            key="_gov_mode_sel",
+        )
+        st.session_state["audit_recording"] = st.toggle(
+            "Record audit trail (EPACK)", value=st.session_state.get("audit_recording", True))
+        st.session_state["human_finalization_required"] = st.toggle(
+            "Require human finalization", value=st.session_state.get("human_finalization_required", True))
 
-    st.sidebar.subheader("Determinism (tester mode)")
-    st.session_state["deterministic_mode"] = st.sidebar.toggle(
-        "Deterministic demo mode",
-        value=st.session_state.get("deterministic_mode", False),
-        help="Best-effort reproducibility. Locks the guided scenario seed and displays it in exports."
-    )
-    st.session_state["deterministic_seed"] = st.sidebar.text_input(
-        "Seed",
-        value=st.session_state.get("deterministic_seed", "demo-seed"),
-        disabled=not st.session_state["deterministic_mode"],
-        help="If enabled, the guided session uses this seed in the scenario id/title."
-    )
+    # ── TRANSPARENCY ─────────────────────────────────────────────────────────
+    with st.sidebar.expander("🔍 Transparency", expanded=False):
+        st.session_state["ui_show_why"]     = st.toggle("Show “Why this answer?”",  value=st.session_state.get("ui_show_why", True))
+        st.session_state["ui_show_changes"] = st.toggle("Show “What changed?”",      value=st.session_state.get("ui_show_changes", True))
+        st.session_state["ui_show_raw"]     = st.toggle("Show raw JSON metadata",              value=st.session_state.get("ui_show_raw", False))
+        st.caption("Guaranteed: EPACK hash-chain, TE-CL ledger, export verification. "
+                   "Not guaranteed: model output truth, external data accuracy.")
 
-    st.sidebar.subheader("Transparency")
-    st.session_state["ui_show_why"] = st.sidebar.toggle("Show “Why this answer?”", value=st.session_state.get("ui_show_why", True))
-    st.session_state["ui_show_changes"] = st.sidebar.toggle("Show “What changed?”", value=st.session_state.get("ui_show_changes", True))
-    st.session_state["ui_show_raw"] = st.sidebar.toggle("Show raw JSON metadata", value=st.session_state.get("ui_show_raw", False))
-
-    with st.sidebar.expander("Trust scope (read this)", expanded=False):
-        st.markdown(
-            """
-**Guaranteed by this system**
-- EPACK blocks are hash-linked (tamper-evident)
-- TE-CL stage-event ledger is hash-chained (tamper-evident)
-- Export-time verification + reconciliation verdict
-
-**Not guaranteed**
-- Model outputs are true (only provenance + governance checks)
-- External tools/data are correct unless independently verified
-- Full determinism across vendor models (unless mocked)
-            """
+    # ── PROVIDERS ────────────────────────────────────────────────────────────
+    with st.sidebar.expander("🤖 Providers", expanded=False):
+        st.session_state["providers"] = st.multiselect(
+            "Active providers",
+            ["openai","grok","groq","deepseek","local"],
+            default=st.session_state.get("providers", ["openai","groq","deepseek"]),
         )
 
-    st.sidebar.subheader("Providers (display)")
-    st.session_state["providers"] = st.sidebar.multiselect("Active providers", ["openai","grok","groq","deepseek","local"], default=st.session_state.get("providers", ["openai","groq","deepseek"]))
+    # ── TESTER / DETERMINISM ─────────────────────────────────────────────────
+    with st.sidebar.expander("🧪 Tester mode", expanded=False):
+        st.session_state["deterministic_mode"] = st.toggle(
+            "Deterministic demo mode",
+            value=st.session_state.get("deterministic_mode", False),
+            help="Locks guided scenario seed for reproducibility.",
+        )
+        st.session_state["deterministic_seed"] = st.text_input(
+            "Seed",
+            value=st.session_state.get("deterministic_seed", "demo-seed"),
+            disabled=not st.session_state["deterministic_mode"],
+        )
+
+    # ── TRUST SCOPE ──────────────────────────────────────────────────────────
+    with st.sidebar.expander("📋 Trust scope", expanded=False):
+        st.markdown(
+            "**Guaranteed**  \n"
+            "- EPACK blocks are hash-linked (tamper-evident)  \n"
+            "- TE-CL ledger is hash-chained  \n"
+            "- Export-time reconciliation verdict  \n"
+            "\n"
+            "**Not guaranteed**  \n"
+            "- Model outputs are factually correct  \n"
+            "- External tools/data are verified  \n"
+            "- Full determinism across vendor models"
+        )
 
     return {
-        "show_why": st.session_state["ui_show_why"],
+        "show_why":     st.session_state["ui_show_why"],
         "show_changes": st.session_state["ui_show_changes"],
-        "show_raw": st.session_state["ui_show_raw"],
+        "show_raw":     st.session_state["ui_show_raw"],
     }
 
 def render_session_controls(client: CommonsClient) -> None:
