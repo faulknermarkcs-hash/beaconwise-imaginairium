@@ -410,13 +410,50 @@ def render_sidebar() -> Dict[str, Any]:
     st.sidebar.header("Connection")
     st.sidebar.text_input("Commons URL", value=st.session_state["base_url"], key="_url_in")
     st.sidebar.text_input("API Token", value=st.session_state["token"], type="password", key="_tok_in")
-    st.sidebar.text_input("Workspace ID", value=st.session_state["workspace_id"], key="_ws_in")
+    st.sidebar.text_input(
+        "Workspace ID",
+        value=st.session_state["workspace_id"],
+        key="_ws_in",
+        help="This should be a workspace UUID returned by Commons (not your email). Use Bootstrap if you don't have one yet.",
+    )
 
-    if st.sidebar.button("Apply connection"):
+    c_apply, c_boot = st.sidebar.columns([1.1, 1.2])
+    with c_apply:
+        apply_conn = st.button("Apply connection", use_container_width=True)
+    with c_boot:
+        bootstrap = st.button("Bootstrap workspace", use_container_width=True, help="Creates a new workspace and mints an owner token via Commons (no prior token required).")
+
+    if apply_conn:
         st.session_state["base_url"] = st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL
         st.session_state["token"] = st.session_state["_tok_in"].strip()
         st.session_state["workspace_id"] = st.session_state["_ws_in"].strip()
 
+    if bootstrap:
+        try:
+            base_url = (st.session_state.get("_url_in") or _DEFAULT_COMMONS_URL).strip() or _DEFAULT_COMMONS_URL
+            created_by = (st.session_state.get("_ws_in") or "").strip() or "public@example.com"
+            name = "Public Workspace" if created_by == "public@example.com" else f"{created_by} Workspace"
+            bootstrap_client = CommonsClient(base_url=base_url, bearer_token="")
+            resp = bootstrap_client.create_workspace(name=name, created_by=created_by)
+            wid = (resp.get("workspace_id") or "").strip()
+            tok = (resp.get("workspace_token") or "").strip()
+            if not wid or not tok:
+                st.error("Commons did not return workspace_id + workspace_token.")
+            else:
+                st.session_state["base_url"] = base_url
+                st.session_state["workspace_id"] = wid
+                st.session_state["token"] = tok
+                # Keep the sidebar inputs in sync
+                st.session_state["_url_in"] = base_url
+                st.session_state["_ws_in"] = wid
+                st.session_state["_tok_in"] = tok
+                # Clear any stale session_id
+                st.session_state["session_id"] = ""
+                st.success("Workspace bootstrapped. Now create a session (or just run a governed turn).")
+        except CommonsError as e:
+            st.error(str(e))
+        except Exception as e:
+            st.error(f"Bootstrap failed: {e}")
     st.sidebar.header("Governance Controls")
     st.session_state["governance_mode"] = st.sidebar.selectbox("Governance mode", ["Strict","Balanced","Fast"], index=["Strict","Balanced","Fast"].index(st.session_state.get("governance_mode","Balanced")))
     st.session_state["audit_recording"] = st.sidebar.toggle("Record audit trail (EPACK)", value=st.session_state.get("audit_recording", True))
@@ -721,12 +758,29 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         alt = st.button("Alternate perspective", use_container_width=True)
 
     if send or evidence_only or alt:
-        sid = (st.session_state.get("session_id") or "").strip()
-        if not sid:
-            st.error("Create or set a session_id first.")
-        elif not prompt.strip():
+        # Require content first
+        if not prompt.strip():
             st.warning("Enter a prompt.")
         else:
+            # Convenience: if no session yet, auto-create one.
+            sid = (st.session_state.get("session_id") or "").strip()
+            if not sid:
+                ws = (st.session_state.get("workspace_id") or "").strip()
+                if not ws:
+                    st.error("Set a Workspace ID (or use Bootstrap workspace) before running a governed turn.")
+                    return
+                try:
+                    title = (st.session_state.get("session_title") or "").strip() or "ImaginAIrium session"
+                    sresp = client.start_session(space_id=ws, title=title)
+                    sid = (sresp.get("session_id") or sresp.get("id") or "").strip()
+                    if not sid:
+                        st.error("Commons did not return a session_id.")
+                        return
+                    st.session_state["session_id"] = sid
+                except CommonsError as e:
+                    st.error(str(e))
+                    return
+
             try:
                 if evidence_only:
                     role2, mtype2 = "Evidence", "evidence"
