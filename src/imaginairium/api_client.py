@@ -195,4 +195,3 @@ class CommonsClient:
         """Download a full auditor bundle ZIP in a single call."""
         r = self._get(f"/audit/bundle/{session_id}")
         return r.content
-
