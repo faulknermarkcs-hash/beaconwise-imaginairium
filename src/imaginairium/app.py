@@ -734,7 +734,7 @@ def _load_messages(client: CommonsClient) -> None:
         return
     try:
         msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = msgs.get("messages") or msgs.get("items") or msgs
+        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
     except CommonsError as e:
         st.error(str(e))
 
