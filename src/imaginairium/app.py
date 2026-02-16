@@ -22,7 +22,7 @@ DEFAULT_PROVIDERS = os.environ.get("PROVIDER_LABELS", "openai · groq · deepsee
 DEFAULT_MODE = os.environ.get("DEFAULT_GOV_MODE", "Balanced").strip()  # Strict | Balanced | Fast
 
 APP_TITLE = "ImaginAIrium — Governed AI\nWorkspace"
-APP_SUBTITLE = "Multi-AI deliberation with verifiable audit artifacts. (No sales pitch; just controls + evidence.)"
+APP_SUBTITLE = "Multi-AI deliberation with verifiable audit artifacts."
 
 
 # -----------------------------
