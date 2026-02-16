@@ -444,11 +444,10 @@ def _do_bootstrap(base: str, ws_name: str) -> None:
         st.sidebar.warning(f"Workspace created ({ws_id}) but no token returned. Keys: {list(data.keys())}")
         return
     # Write both canonical state and widget keys so Streamlit reflects immediately
-    st.session_state.update({
-        "token": new_token, "_tok_in": new_token,
-        "base_url": base,   "_url_in": base,
-        "workspace_id": ws_id, "_ws_in": ws_id,
-    })
+    # Only write canonical state — widget keys cannot be touched after render
+    st.session_state["token"]        = new_token
+    st.session_state["base_url"]     = base
+    st.session_state["workspace_id"] = ws_id
     st.rerun()
 
 
@@ -470,10 +469,15 @@ def render_sidebar() -> Dict[str, Any]:
             unsafe_allow_html=True,
         )
 
-    st.sidebar.text_input("Commons URL", value=st.session_state["base_url"], key="_url_in")
-    st.sidebar.text_input("Workspace name / ID", value=st.session_state.get("workspace_id",""), key="_ws_in",
+    # No key= on these inputs — value= will reflect canonical state on every rerun
+    # We read them back via st.session_state using their auto-generated label keys
+    _url_val = st.sidebar.text_input("Commons URL",
+        value=st.session_state.get("base_url", _DEFAULT_COMMONS_URL))
+    _ws_val  = st.sidebar.text_input("Workspace name / ID",
+        value=st.session_state.get("workspace_id",""),
         help="For Bootstrap: the name you want. For Apply: an existing workspace UUID.")
-    st.sidebar.text_input("API Token", value=st.session_state.get("token",""), type="password", key="_tok_in",
+    _tok_val = st.sidebar.text_input("API Token",
+        value=st.session_state.get("token",""), type="password",
         help="Filled automatically after Bootstrap. Paste manually if you have an existing token.")
 
     col1, col2 = st.sidebar.columns(2)
@@ -481,17 +485,17 @@ def render_sidebar() -> Dict[str, Any]:
         if st.button("Bootstrap", use_container_width=True, type="primary",
                      help="Create a new workspace — no token required"):
             try:
-                ws_name = st.session_state["_ws_in"].strip() or "Workspace"
-                base = (st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL).rstrip("/")
+                ws_name = _ws_val.strip() or "Workspace"
+                base = (_url_val.strip() or _DEFAULT_COMMONS_URL).rstrip("/")
                 _do_bootstrap(base, ws_name)
             except Exception as exc:
                 st.sidebar.error(str(exc))
     with col2:
         if st.button("Apply", use_container_width=True,
                      help="Connect with an existing token"):
-            st.session_state["base_url"]     = st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL
-            st.session_state["token"]        = st.session_state["_tok_in"].strip()
-            st.session_state["workspace_id"] = st.session_state["_ws_in"].strip()
+            st.session_state["base_url"]     = _url_val.strip() or _DEFAULT_COMMONS_URL
+            st.session_state["token"]        = _tok_val.strip()
+            st.session_state["workspace_id"] = _ws_val.strip()
             st.rerun()
 
     st.sidebar.divider()
@@ -571,7 +575,7 @@ def render_session_controls(client: CommonsClient) -> None:
     if create:
         try:
             # Read live sidebar input first, fall back to stored value
-            ws = (st.session_state.get("_ws_in") or st.session_state.get("workspace_id","")).strip()
+            ws = (st.session_state.get("workspace_id") or "").strip()
             # Keep stored value in sync
             if ws:
                 st.session_state["workspace_id"] = ws
@@ -600,7 +604,7 @@ def _load_messages(client: CommonsClient) -> None:
     # Guided tester flow: one-click mini deliberation + auditor bundle (no typing required)
     with st.expander("Run test session (guided) — one-click pilot flow", expanded=True):
         st.caption("Creates a fresh session, posts a seeded prompt, waits for 4-role deliberation, then checkpoints + exports an auditor bundle.")
-        wsid = (st.session_state.get("_ws_in") or st.session_state.get("workspace_id") or "").strip()
+        wsid = (st.session_state.get("workspace_id") or "").strip()
         if wsid:
             st.session_state["workspace_id"] = wsid
         if not wsid:
@@ -1114,3 +1118,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
