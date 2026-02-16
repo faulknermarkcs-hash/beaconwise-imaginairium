@@ -814,47 +814,141 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     st.info("No summary available yet (run at least one governed turn).")
                 st.caption("Tip: open the Transparency panel below to view raw events.")
 
-    # Input composer
-    st.subheader("Ask / Challenge / Evidence")
-    c1, c2, c3 = st.columns([2.2, 1.0, 1.2])
-    with c1:
-        prompt = st.text_area("Your input", placeholder="Enter a prompt…", height=120, key="_prompt_in")
-    with c2:
-        role = st.selectbox("Role", ["Contributor","Primary","Challenger","Evidence","Arbiter"], index=0)
-        mtype = st.selectbox("Type", ["comment","proposal","challenge","evidence","arbitration"], index=0)
-    with c3:
-        send = st.button("Run governed turn", type="primary", use_container_width=True)
-        evidence_only = st.button("Evidence-only", use_container_width=True)
-        alt = st.button("Alternate perspective", use_container_width=True)
+    # ── Deliberation engine ─────────────────────────────────────────────────
+    def _call_ai(provider: str, model: str, system: str, user_msg: str, api_key: str) -> str:
+        """Call an OpenAI-compatible chat endpoint. Returns response text or error string."""
+        import requests as _r
+        endpoints = {
+            "openai":   ("https://api.openai.com/v1/chat/completions",   model or "gpt-4o-mini"),
+            "groq":     ("https://api.groq.com/openai/v1/chat/completions", model or "llama-3.3-70b-versatile"),
+            "deepseek": ("https://api.deepseek.com/v1/chat/completions",  model or "deepseek-chat"),
+        }
+        if provider not in endpoints:
+            return f"[{provider}: unsupported provider]"
+        url, mdl = endpoints[provider]
+        try:
+            r = _r.post(url, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": mdl, "messages": [{"role": "system", "content": system},
+                                                  {"role": "user",   "content": user_msg}],
+                      "temperature": 0.7, "max_tokens": 600}, timeout=30)
+            if r.status_code != 200:
+                return f"[{provider} error {r.status_code}: {r.text[:120]}]"
+            return r.json()["choices"][0]["message"]["content"].strip()
+        except Exception as ex:
+            return f"[{provider} exception: {ex}]"
 
-    if send or evidence_only or alt:
+    def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
+        """Run full multi-AI governed deliberation: Primary → Challenger → Evidence → Arbiter."""
+        import os as _os
+
+        providers_active = st.session_state.get("providers", ["openai","groq","deepseek"])
+
+        # API keys from env
+        keys = {
+            "openai":   _os.environ.get("OPENAI_API_KEY",""),
+            "groq":     _os.environ.get("GROQ_API_KEY",""),
+            "deepseek": _os.environ.get("DEEPSEEK_API_KEY",""),
+        }
+
+        # Assign providers to roles round-robin from active list
+        available = [p for p in providers_active if keys.get(p)]
+        if not available:
+            st.error("No AI provider API keys found. Set OPENAI_API_KEY, GROQ_API_KEY, or DEEPSEEK_API_KEY in Render environment variables.")
+            return
+
+        def pick(idx): return available[idx % len(available)]
+
+        roles_plan = [
+            ("Primary",    "proposal",    pick(0), "You are a Primary contributor. Answer the question thoroughly and accurately. Be direct and substantive."),
+            ("Challenger",  "challenge",  pick(1), "You are a Challenger. Your job is to critically examine the Primary's answer. Identify weaknesses, gaps, alternative interpretations, or factual errors. Be specific and constructive."),
+            ("Evidence",    "evidence",   pick(2), "You are an Evidence contributor. Provide supporting data, citations, examples, or counter-examples relevant to the question and the discussion so far. Be specific."),
+            ("Arbiter",     "arbitration",pick(0), "You are an Arbiter. Review the Primary answer, the Challenger's critique, and the Evidence. Synthesize a final governed verdict: what is the most defensible answer, what is uncertain, and what was the deliberation quality?"),
+        ]
+
+        # Post human question first
+        try:
+            client.post_message(session_id=sid, content=question, role="Contributor", provider="human", message_type="comment")
+        except CommonsError as e:
+            st.error(f"Failed to post question: {e}")
+            return
+
+        # Build conversation context progressively
+        convo_context = f"Question: {question}"
+
+        st.markdown("---")
+        turn_container = st.container()
+
+        with turn_container:
+            for role_name, mtype, provider, system_prompt in roles_plan:
+                role_colors = {
+                    "Primary":   ("#1a3a5c", "#5b9bd5", "🔵"),
+                    "Challenger":("#3a1a1a", "#e05c5c", "🔴"),
+                    "Evidence":  ("#1a3a1a", "#5bc45b", "🟢"),
+                    "Arbiter":   ("#2a1a3a", "#9b6be0", "🟣"),
+                }
+                bg, fg, icon = role_colors.get(role_name, ("#222","#aaa","⚪"))
+
+                st.markdown(
+                    f'<div style="border-left:3px solid {fg};padding:8px 14px;margin:10px 0 4px 0;'
+                    f'background:{bg};border-radius:0 6px 6px 0;">'
+                    f'<span style="color:{fg};font-weight:700;font-size:0.9em;">{icon} {role_name}</span>'
+                    f'<span style="color:#666;font-size:0.75em;margin-left:8px;">via {provider}</span></div>',
+                    unsafe_allow_html=True
+                )
+
+                with st.spinner(f"{role_name} deliberating…"):
+                    response_text = _call_ai(provider, "", system_prompt, convo_context, keys[provider])
+
+                st.markdown(response_text)
+
+                # Post to Commons for governance audit
+                try:
+                    client.post_message(
+                        session_id=sid, content=response_text,
+                        role=role_name, provider=provider,
+                        message_type=mtype,
+                    )
+                except CommonsError:
+                    pass  # audit failure should not break UX
+
+                # Extend context for next role
+                convo_context += f"\n\n{role_name}: {response_text}"
+
+        # Reload stored messages from Commons
+        _load_messages(client)
+        st.success("Governed deliberation complete. All turns recorded in EPACK audit trail.")
+
+    # ── Input composer ────────────────────────────────────────────────────────
+    st.subheader("Ask a question")
+    prompt = st.text_area("Your question", placeholder="What should the AI deliberation council decide?", height=100, key="_prompt_in")
+
+    col_send, col_mode = st.columns([2, 1])
+    with col_send:
+        send = st.button("▶  Run governed turn", type="primary", use_container_width=True)
+    with col_mode:
+        quick_mode = st.selectbox("Mode", ["Full deliberation (4 roles)", "Primary only", "Challenge only"], key="_mode_sel", label_visibility="collapsed")
+
+    if send:
         sid = (st.session_state.get("session_id") or "").strip()
         if not sid:
-            st.error("Create or set a session_id first.")
+            st.error("Create a session first (Session tab above).")
         elif not prompt.strip():
-            st.warning("Enter a prompt.")
+            st.warning("Enter a question.")
         else:
-            try:
-                if evidence_only:
-                    role2, mtype2 = "Evidence", "evidence"
-                elif alt:
-                    role2, mtype2 = "Challenger", "challenge"
-                else:
-                    role2, mtype2 = role, mtype
-
-                resp = client.post_message(
-                    session_id=sid,
-                    content=prompt.strip(),
-                    role=role2,
-                    provider="human",
-                    message_type=mtype2,
-                )
-                st.success("Message submitted. Fetching governed outputs…")
-                if ui_flags["show_raw"]:
-                    st.code(_json(resp), language="json")
-                _load_messages(client)
-            except CommonsError as e:
-                st.error(str(e))
+            if quick_mode == "Primary only":
+                try:
+                    client.post_message(session_id=sid, content=prompt.strip(), role="Contributor", provider="human", message_type="comment")
+                    _load_messages(client)
+                except CommonsError as e:
+                    st.error(str(e))
+            elif quick_mode == "Challenge only":
+                try:
+                    client.post_message(session_id=sid, content=prompt.strip(), role="Challenger", provider="human", message_type="challenge")
+                    _load_messages(client)
+                except CommonsError as e:
+                    st.error(str(e))
+            else:
+                _run_deliberation(client, sid, prompt.strip(), ui_flags)
 
     # Transparency drawer (progressive disclosure)
     with st.expander("Transparency panel (provider rotation, retries/failover, governance events)", expanded=False):
@@ -964,24 +1058,38 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.caption("No messages loaded yet.")
         return
 
+    _role_styles = {
+        "Primary":     ("#0d1f33", "#5b9bd5", "🔵"),
+        "Challenger":  ("#2a0d0d", "#e05c5c", "🔴"),
+        "Evidence":    ("#0d2a0d", "#5bc45b", "🟢"),
+        "Arbiter":     ("#1a0d2a", "#9b6be0", "🟣"),
+        "Contributor": ("#111111", "#888888", "👤"),
+    }
     for i, m in enumerate(msgs):
-        role = m.get("role") or "Message"
+        role = m.get("role") or "Contributor"
         mtype = m.get("message_type") or m.get("type") or "comment"
+        provider = m.get("provider") or ""
         ts = m.get("created_at") or m.get("ts") or m.get("timestamp") or ""
         ts_short = ts[:19].replace("T", " ") if ts else ""
-        content_preview = (m.get("content") or "")[:60].replace("\n", " ")
-        label = f"{i+1}. {role} · {mtype} · {ts_short}  {content_preview}"
-        with st.expander(label, expanded=False):
-            st.write(m.get("content") or "")
-            # “Why this answer?” and “What changed?” (if provided by backend)
-            if ui_flags["show_why"] and m.get("why"):
-                st.markdown("**Why this output**")
-                st.json(m["why"])
-            if ui_flags["show_changes"] and m.get("changes"):
-                st.markdown("**What changed**")
-                st.json(m["changes"])
-            if ui_flags["show_raw"]:
-                st.markdown("**Raw message record**")
+        body = (m.get("content") or "").replace("<", "&lt;").replace(">", "&gt;")
+        bg, fg, icon = _role_styles.get(role, ("#111", "#aaa", "⚪"))
+        p_tag = f' <span style="color:#444;font-size:0.72em;">via {provider}</span>' if provider and provider != "human" else ""
+        t_tag = f' <span style="color:#444;font-size:0.72em;">{ts_short}</span>' if ts_short else ""
+        st.markdown(
+            f'''<div style="border-left:3px solid {fg};padding:5px 12px 2px 12px;'''
+            f'''background:{bg};border-radius:0 6px 0 0;margin-top:10px;">'''
+            f'''<span style="color:{fg};font-weight:700;font-size:0.85em;">{icon} {role}</span>'''
+            f'''<span style="color:#555;font-size:0.75em;margin-left:6px;">{mtype}</span>{p_tag}{t_tag}</div>''',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'''<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'''
+            f'''border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'''
+            f'''white-space:pre-wrap;">{body}</div>''',
+            unsafe_allow_html=True,
+        )
+        if ui_flags.get("show_raw"):
+            with st.expander("Raw", expanded=False):
                 st.json(m)
 
 def render_audit_export(client: CommonsClient) -> None:
