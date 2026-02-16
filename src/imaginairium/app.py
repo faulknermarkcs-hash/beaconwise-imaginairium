@@ -458,16 +458,29 @@ def render_sidebar() -> Dict[str, Any]:
                 import requests as _req
                 base = (st.session_state["_url_in"].strip() or _DEFAULT_COMMONS_URL).rstrip("/")
                 resp = _req.post(f"{base}/workspaces/", json={"name": ws_name, "created_by": ws_name}, timeout=20)
-                data = resp.json() if resp.status_code < 400 else {}
-                new_token = data.get("token") or data.get("api_token") or data.get("access_token") or ""
-                ws_id = data.get("workspace_id") or data.get("id") or ws_name
-                if new_token:
-                    st.session_state["token"] = new_token
-                if ws_id:
-                    st.session_state["workspace_id"] = str(ws_id)
-                st.sidebar.success(f"Bootstrapped: {ws_id}")
-                if not new_token:
-                    st.sidebar.warning("No token returned — set manually if required.")
+                if resp.status_code >= 400:
+                    st.sidebar.error(f"Bootstrap failed: HTTP {resp.status_code} {resp.text[:200]}")
+                else:
+                    data = resp.json()
+                    # Commons returns "workspace_token" (M3 capability token)
+                    new_token = (
+                        data.get("workspace_token")
+                        or data.get("token")
+                        or data.get("api_token")
+                        or data.get("access_token")
+                        or ""
+                    )
+                    ws_id = data.get("workspace_id") or data.get("id") or ws_name
+                    if new_token:
+                        st.session_state["token"] = new_token
+                        st.session_state["base_url"] = base
+                    if ws_id:
+                        st.session_state["workspace_id"] = str(ws_id)
+                    if new_token:
+                        st.sidebar.success(f"✓ Workspace created. Token stored. ID: {ws_id}")
+                        st.sidebar.info("Copy your token from the API Token field now — it cannot be recovered after a server restart.")
+                    else:
+                        st.sidebar.warning(f"Workspace created (ID: {ws_id}) but no token returned. Response: {list(data.keys())}")
             except Exception as exc:
                 st.sidebar.error(str(exc))
 
