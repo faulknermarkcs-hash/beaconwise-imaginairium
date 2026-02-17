@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 """
-ImaginAIrium — Governed AI Workspace (Streamlit)
-
-Enterprise UX goals (no marketing, just utility):
+Enterprise UX goals:
 - Make governance state obvious at all times (context bar).
 - Keep primary workflow simple (ask → governed turn → review).
 - Progressive disclosure for transparency (events/audit details when needed).
