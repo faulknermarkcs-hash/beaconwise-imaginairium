@@ -1590,37 +1590,48 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         with col1:
             if st.button("📦 Export Full Audit Bundle", use_container_width=True, disabled=not bool(sid)):
                 try:
-                    chain = client.export_chain(sid)
-                    keys = client.audit_export_keys()
-                    
-                    bundle = {
-                        "session_id": sid,
-                        "workspace_id": st.session_state.get("workspace_id"),
-                        "exported_at": datetime.now(timezone.utc).isoformat(),
-                        "governance_config": {
-                            "mode": st.session_state.get("governance_mode"),
-                            "audit_recording": st.session_state.get("audit_recording"),
-                            "human_finalization_required": st.session_state.get("human_finalization_required"),
-                            "deterministic_mode": st.session_state.get("deterministic_mode"),
-                            "policy_version": "TEK-v1.0",
-                        },
-                        "active_models": st.session_state.get("active_models", {}),
-                        "rotation_mode": st.session_state.get("rotation_mode"),
-                        "sticky_models_enabled": st.session_state.get("sticky_models_enabled"),
-                        "failover_history": st.session_state.get("failover_history", {}),
-                        "epack_chain": chain,
-                        "verification_keys": keys,
-                    }
-                    
+                    # Try the full auditor bundle ZIP first (preferred)
+                    zip_bytes = client.get_auditor_bundle(sid)
                     st.download_button(
-                        "Download Bundle JSON",
-                        data=_json(bundle),
-                        file_name=f"audit_bundle_{sid[:8]}.json",
-                        mime="application/json",
+                        "⬇ Download Auditor Bundle (ZIP)",
+                        data=zip_bytes,
+                        file_name=f"audit_bundle_{sid[:8]}.zip",
+                        mime="application/zip",
                         use_container_width=True
                     )
-                except Exception as e:
-                    st.error(f"Export failed: {e}")
+                except Exception:
+                    # Fall back to JSON bundle assembled from parts
+                    try:
+                        chain = client.audit_export_chain(sid)
+                        try:
+                            keys = client.audit_export_keys()
+                        except Exception:
+                            keys = {}
+                        bundle = {
+                            "session_id": sid,
+                            "workspace_id": st.session_state.get("workspace_id"),
+                            "exported_at": datetime.now(timezone.utc).isoformat(),
+                            "governance_config": {
+                                "mode": st.session_state.get("governance_mode"),
+                                "audit_recording": st.session_state.get("audit_recording"),
+                                "human_finalization_required": st.session_state.get("human_finalization_required"),
+                                "policy_version": "TEK-v1.0",
+                            },
+                            "active_models": st.session_state.get("active_models", {}),
+                            "rotation_mode": st.session_state.get("rotation_mode"),
+                            "failover_history": st.session_state.get("failover_history", {}),
+                            "epack_chain": chain,
+                            "verification_keys": keys,
+                        }
+                        st.download_button(
+                            "⬇ Download Audit Bundle (JSON)",
+                            data=_json(bundle),
+                            file_name=f"audit_bundle_{sid[:8]}.json",
+                            mime="application/json",
+                            use_container_width=True
+                        )
+                    except Exception as e:
+                        st.error(f"Export failed: {e}")
         
         with col2:
             if st.button("📋 Export Decision Only", use_container_width=True, disabled=not bool(sid)):
@@ -1647,9 +1658,16 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         with col3:
             if st.button("📊 Export TE-CL Events", use_container_width=True, disabled=not bool(sid)):
                 try:
-                    tecl_data = client.export_tecl(sid)
+                    # Get chain to find epack_head, then fetch TE-CL events
+                    chain = client.audit_export_chain(sid)
+                    epack_id = chain.get("epack_head") or chain.get("head") or sid
+                    try:
+                        tecl_data = client.get_tecl_events(epack_id)
+                    except Exception:
+                        # Fall back to just the chain export as TE-CL record
+                        tecl_data = chain
                     st.download_button(
-                        "Download TE-CL JSON",
+                        "⬇ Download TE-CL JSON",
                         data=_json(tecl_data),
                         file_name=f"tecl_{sid[:8]}.json",
                         mime="application/json",
@@ -1715,9 +1733,10 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         # Audit bundle preview
         st.markdown("### Audit Bundle Preview")
         if sid:
-            with st.expander("View audit bundle structure (collapsed)", expanded=False):
+            with st.expander("View audit bundle structure", expanded=False):
                 try:
-                    chain = client.export_chain(sid)
+                    chain = client.audit_export_chain(sid)
+                    blocks = chain.get("blocks") or []
                     preview = {
                         "session_id": sid,
                         "governance_config": {
@@ -1725,14 +1744,16 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                             "audit_recording": st.session_state.get("audit_recording"),
                         },
                         "active_models": st.session_state.get("active_models", {}),
+                        "failover_history": st.session_state.get("failover_history", {}),
                         "epack_chain_preview": {
-                            "block_count": len(chain.get("blocks", [])),
-                            "chain_hash": chain.get("blocks", [{}])[-1].get("block_hash", "")[:16] + "..." if chain.get("blocks") else "N/A",
+                            "block_count": len(blocks),
+                            "chain_head": chain.get("epack_head") or chain.get("head") or "N/A",
+                            "latest_hash": blocks[-1].get("block_hash", "")[:20] + "..." if blocks else "N/A",
                         },
                     }
                     st.json(preview)
                 except Exception as e:
-                    st.error(f"Could not load preview: {e}")
+                    st.caption(f"Preview unavailable: {e}")
         else:
             st.info("Create a session and run a deliberation to generate audit bundle.")
 
