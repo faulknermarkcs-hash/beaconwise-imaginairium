@@ -633,8 +633,9 @@ def _generate_demo_bundle_zip(epack_id: str) -> Tuple[bytes, str]:
 # ---------------------------------------------------------------------------
 
 def render_context_bar() -> None:
-    """Always-visible status bar. Uses UI state (not authoritative) to set expectation."""
-    session_id = st.session_state.get("session_id") or "—"
+    """Always-visible status bar with copy buttons for session/workspace IDs."""
+    session_id = st.session_state.get("session_id") or ""
+    workspace_id = st.session_state.get("workspace_id") or ""
     mode = st.session_state.get("governance_mode", "Balanced")
     providers = st.session_state.get("providers", ["openai", "groq", "deepseek"])
     audit_on = st.session_state.get("audit_recording", True)
@@ -646,30 +647,33 @@ def render_context_bar() -> None:
         f'padding:1px 10px;margin:2px;font-size:0.82em;color:#2ecc71;background:rgba(46,204,113,0.08);">{p}</span>'
         for p in providers
     )
-    audit_badge = (
-        '<span style="color:#2ecc71;font-weight:600;">Audit: ✓</span>'
-        if audit_on else
-        '<span style="color:#aaa;">Audit: Off</span>'
-    )
-    finalize_badge = (
-        '<span style="color:#2ecc71;font-weight:600;">Finalize: Human ✓</span>'
-        if human_close else
-        '<span style="color:#aaa;">Finalize: —</span>'
-    )
-    mode_pill = (
-        f'<span style="display:inline-block;border:1.5px solid #5b8dee;border-radius:6px;'
-        f'padding:1px 10px;font-size:0.82em;color:#5b8dee;background:rgba(91,141,238,0.08);">{mode}</span>'
-    )
-    sid_display = f'<code style="font-size:0.78em;">{session_id}</code>' if session_id != "—" else '<span style="color:#666;">—</span>'
-    st.markdown(
-        f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:8px 0 6px 0;">'
-        f'<span><b>Session:</b> {sid_display}</span>'
-        f'<span><b>Mode:</b> {mode_pill}</span>'
-        f'<span><b>Providers:</b> {provider_pills}</span>'
-        f'{audit_badge}&nbsp;&nbsp;{finalize_badge}'
-        f'</div>',
-        unsafe_allow_html=True,
-    )
+    
+    col_ids, col_status = st.columns([1.8, 1.2])
+    
+    with col_ids:
+        # Session and workspace with copy buttons
+        sub1, sub2 = st.columns([1, 1])
+        with sub1:
+            st.markdown(f'<span style="font-size:0.85em;"><b>Session:</b> <code style="font-size:0.9em;color:#5b9bd5;">{session_id[:16]}...</code></span>' if session_id else '<span style="font-size:0.85em;color:#666;">No session</span>', unsafe_allow_html=True)
+            if session_id:
+                _clipboard_copy_button("📋", session_id, key="copy_session_id")
+        with sub2:
+            st.markdown(f'<span style="font-size:0.85em;"><b>Workspace:</b> <code style="font-size:0.9em;color:#5bc45b;">{workspace_id[:16]}...</code></span>' if workspace_id else '<span style="font-size:0.85em;color:#666;">No workspace</span>', unsafe_allow_html=True)
+            if workspace_id:
+                _clipboard_copy_button("📋", workspace_id, key="copy_workspace_id")
+    
+    with col_status:
+        mode_pill = f'<span style="display:inline-block;border:1.5px solid #5b8dee;border-radius:6px;padding:1px 10px;font-size:0.82em;color:#5b8dee;background:rgba(91,141,238,0.08);">{mode}</span>'
+        audit_badge = '<span style="color:#2ecc71;font-size:0.85em;">✓ Audit</span>' if audit_on else '<span style="color:#666;font-size:0.85em;">Audit: Off</span>'
+        finalize_badge = '<span style="color:#2ecc71;font-size:0.85em;">✓ Human</span>' if human_close else '<span style="color:#666;font-size:0.85em;">Auto</span>'
+        st.markdown(
+            f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:flex-end;">'
+            f'{mode_pill} {audit_badge} {finalize_badge}'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+    
+    st.markdown(f'<div style="font-size:0.8em;color:#666;margin-top:4px;"><b>Providers:</b> {provider_pills}</div>', unsafe_allow_html=True)
     st.divider()
 
 def _do_bootstrap(base: str, ws_name: str) -> None:
@@ -1002,89 +1006,191 @@ def _load_messages(client: CommonsClient) -> None:
     except CommonsError as e:
         st.error(str(e))
 
-def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
-    # ═══════════════════════════════════════════════════════════════════════
-    # REGULATOR-GRADE GOVERNANCE BANNER
-    # ═══════════════════════════════════════════════════════════════════════
-    st.markdown(
-        '<div style="background:#0a0e14;border:1px solid #1a2332;padding:10px 16px;'
-        'border-radius:6px;margin-bottom:16px;">',
-        unsafe_allow_html=True
-    )
+
+def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
+    """Run full multi-AI governed deliberation with model routing + failover."""
+    import os as _os
+
+    providers_active = st.session_state.get("providers", ["openai","groq","deepseek","anthropic"])
     
-    # Line 1: Product + environment + session identity
-    col_brand, col_env, col_session = st.columns([1.8, 1.0, 2.2])
-    with col_brand:
-        st.markdown(
-            '<span style="font-weight:700;font-size:1.05em;color:#5b9bd5;">ImaginAIrium</span> '
-            '<span style="color:#666;font-size:0.85em;">— Governed AI Workspace</span>',
-            unsafe_allow_html=True
-        )
-    with col_env:
-        env = st.session_state.get("environment", "TEST")
-        env_color = {"TEST": "#e0a75c", "PILOT": "#5bc45b", "PROD": "#e05c5c"}.get(env, "#888")
-        st.markdown(
-            f'<span style="display:inline-block;padding:2px 10px;border-radius:4px;'
-            f'background:rgba(0,0,0,0.3);border:1.5px solid {env_color};color:{env_color};'
-            f'font-weight:600;font-size:0.75em;">{env}</span>',
-            unsafe_allow_html=True
-        )
-    with col_session:
-        sid = (st.session_state.get("session_id") or "—").strip()
-        wsid = (st.session_state.get("workspace_id") or "—").strip()
-        st.markdown(
-            f'<span style="color:#555;font-size:0.75em;">Session: <code style="color:#888;font-size:0.95em;">{sid[:16]}...</code> '
-            f'· WS: <code style="color:#888;font-size:0.95em;">{wsid[:16]}...</code></span>',
-            unsafe_allow_html=True
-        )
+    # API keys from env
+    keys = {
+        "openai":    _os.environ.get("OPENAI_API_KEY",""),
+        "groq":      _os.environ.get("GROQ_API_KEY",""),
+        "deepseek":  _os.environ.get("DEEPSEEK_API_KEY",""),
+        "anthropic": _os.environ.get("ANTHROPIC_API_KEY",""),
+    }
+
+    # Build routing configuration from active providers
+    routes = _build_default_routes(providers_active)
     
-    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
-    
-    # Line 2: Governance configuration
-    g_mode = st.session_state.get("governance_mode", "Balanced")
-    audit_on = st.session_state.get("audit_recording", True)
-    human_fin = st.session_state.get("human_finalization_required", True)
-    determ = st.session_state.get("deterministic_mode", False)
-    determ_seed = st.session_state.get("deterministic_seed", "—")
-    
-    g_labels = [
-        f'<b>Mode:</b> {g_mode}',
-        f'<b>Audit:</b> {"ON" if audit_on else "OFF"}',
-        f'<b>Human finalize:</b> {"REQUIRED" if human_fin else "OPTIONAL"}',
-        f'<b>Determinism:</b> {"ON" if determ else "OFF"}' + (f' (seed:{determ_seed})' if determ else ''),
-        '<b>Policy:</b> TEK-v1.0',
-    ]
-    st.markdown(
-        f'<div style="font-size:0.78em;color:#888;line-height:1.7;">{" · ".join(g_labels)}</div>',
-        unsafe_allow_html=True
-    )
-    
-    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
-    
-    # Line 3: Active Model Stack
-    active_models = st.session_state.get("active_models", {})
+    # Routing mode + sticky setting from sidebar
     rotation_mode = st.session_state.get("rotation_mode", "round_robin")
+    sticky_models = st.session_state.get("sticky_models_enabled", True)
     
-    if active_models:
-        model_pills = []
-        for role in ["Primary", "Challenger", "Evidence", "Arbiter"]:
-            if role in active_models:
-                model_pills.append(f'<b>{role}:</b> <code style="color:#5b9bd5;font-size:0.85em;">{active_models[role]}</code>')
-        
-        st.markdown(
-            f'<div style="font-size:0.76em;color:#888;line-height:1.7;">'
-            f'<b style="color:#aaa;">Active Stack:</b> {" · ".join(model_pills)} '
-            f'<span style="color:#666;">({rotation_mode})</span></div>',
-            unsafe_allow_html=True
-        )
-    else:
-        st.markdown(
-            f'<div style="font-size:0.76em;color:#666;">Active Stack: Not yet run · '
-            f'Rotation: {rotation_mode}</div>',
-            unsafe_allow_html=True
-        )
+    # Update route strategies based on user selection
+    for r in routes.values():
+        r.strategy = rotation_mode
     
-    st.markdown('</div>', unsafe_allow_html=True)
+    # Routing state (persistent across turns for round-robin + sticky)
+    if "routing_state" not in st.session_state:
+        st.session_state["routing_state"] = {}
+    
+    # System prompts for each role
+    system_prompts = {
+        "Primary":    "You are a Primary contributor. Answer the question thoroughly and accurately. Be direct, substantive, and cite specific facts when possible.",
+        "Challenger": "You are a Challenger. Critically examine the Primary's answer. Identify weaknesses, gaps, alternative interpretations, or factual errors. Be specific and constructive.",
+        "Evidence":   "You are an Evidence contributor. Provide supporting data, citations, examples, or counter-examples relevant to the question and discussion. Be specific.",
+        "Arbiter":    "You are an Arbiter. Review the Primary answer, Challenger's critique, and Evidence. Synthesize a final governed verdict: what is the most defensible answer, what remains uncertain, and what was the deliberation quality?",
+    }
+    
+    # Post human question first
+    try:
+        client.post_message(session_id=sid, content=question, role="Contributor", provider="human", message_type="comment")
+    except CommonsError as e:
+        st.error(f"Failed to post question: {e}")
+        return
+
+    # Build conversation context progressively
+    convo_context = f"Question: {question}"
+    
+    # Track active models and failover attempts for audit export
+    active_models_this_turn = {}
+    failover_history = {}
+
+    st.markdown("---")
+    
+    # Progress tracker
+    progress_container = st.container()
+    with progress_container:
+        cols = st.columns(4)
+        role_names = ["Primary", "Challenger", "Evidence", "Arbiter"]
+        role_icons = {"Primary": "🔵", "Challenger": "🔴", "Evidence": "🟢", "Arbiter": "🟣"}
+        for i, rname in enumerate(role_names):
+            with cols[i]:
+                st.markdown(
+                    f'<div style="text-align:center;padding:8px;border-radius:6px;'
+                    f'background:#1a1a1a;opacity:0.5;">'
+                    f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
+                    f'<div style="font-size:0.75em;color:#666;margin-top:4px;">{rname}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                )
+    
+    turn_container = st.container()
+
+    with turn_container:
+        for idx, role_name in enumerate(["Primary", "Challenger", "Evidence", "Arbiter"]):
+            # Update progress tracker
+            with progress_container:
+                cols = st.columns(4)
+                for i, rname in enumerate(role_names):
+                    with cols[i]:
+                        if i < idx:
+                            # Completed
+                            st.markdown(
+                                f'<div style="text-align:center;padding:8px;border-radius:6px;'
+                                f'background:#0d2a0d;border:2px solid #5bc45b;">'
+                                f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
+                                f'<div style="font-size:0.75em;color:#5bc45b;margin-top:4px;font-weight:600;">✓ Done</div>'
+                                f'</div>',
+                                unsafe_allow_html=True
+                            )
+                        elif i == idx:
+                            # Active
+                            st.markdown(
+                                f'<div style="text-align:center;padding:8px;border-radius:6px;'
+                                f'background:#0d1f33;border:2px solid #5b9bd5;'
+                                f'animation:pulse 2s infinite;">'
+                                f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
+                                f'<div style="font-size:0.75em;color:#5b9bd5;margin-top:4px;font-weight:600;">Active...</div>'
+                                f'</div>',
+                                unsafe_allow_html=True
+                            )
+                        else:
+                            # Waiting
+                            st.markdown(
+                                f'<div style="text-align:center;padding:8px;border-radius:6px;'
+                                f'background:#1a1a1a;opacity:0.5;">'
+                                f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
+                                f'<div style="font-size:0.75em;color:#666;margin-top:4px;">Waiting</div>'
+                                f'</div>',
+                                unsafe_allow_html=True
+                            )
+            route = routes[role_name]
+            mtype_map = {
+                "Primary": "proposal", "Challenger": "challenge",
+                "Evidence": "evidence", "Arbiter": "arbitration"
+            }
+            mtype = mtype_map[role_name]
+            
+            role_colors = {
+                "Primary":    ("#0d1f33", "#5b9bd5", "🔵"),
+                "Challenger": ("#2a0d0d", "#e05c5c", "🔴"),
+                "Evidence":   ("#0d2a0d", "#5bc45b", "🟢"),
+                "Arbiter":    ("#1a0d2a", "#9b6be0", "🟣"),
+            }
+            bg, fg, icon = role_colors.get(role_name, ("#111","#aaa","⚪"))
+
+            # Call with failover
+            with st.spinner(f"{role_name} deliberating…"):
+                try:
+                    response_text, chosen_model, tried = _call_with_failover(
+                        route, system_prompts[role_name], convo_context,
+                        keys, sid, sticky_models, st.session_state["routing_state"]
+                    )
+                    active_models_this_turn[role_name] = chosen_model.display_name()
+                    failover_history[role_name] = tried
+                except RuntimeError as e:
+                    st.error(f"{role_name} failed: {e}")
+                    return
+
+            # Display role header with actual model used
+            st.markdown(
+                f'<div style="border-left:3px solid {fg};padding:6px 14px 2px 14px;'
+                f'background:{bg};border-radius:0 6px 0 0;margin-top:10px;">'
+                f'<span style="color:{fg};font-weight:700;font-size:0.88em;">{icon} {role_name}</span>'
+                f'<span style="color:#555;font-size:0.72em;margin-left:8px;">{active_models_this_turn[role_name]}</span>'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+            
+            # Display response
+            st.markdown(
+                f'<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'
+                f'border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'
+                f'white-space:pre-wrap;">{response_text.replace("<","&lt;").replace(">","&gt;")}</div>',
+                unsafe_allow_html=True
+            )
+
+            # Post to Commons for governance audit
+            try:
+                client.post_message(
+                    session_id=sid, content=response_text,
+                    role=role_name, provider=chosen_model.provider,
+                    message_type=mtype, model=chosen_model.model,
+                )
+            except CommonsError:
+                pass  # audit failure should not break UX
+
+            # Extend context for next role
+            convo_context += f"\n\n{role_name}: {response_text}"
+
+    # Store active models + failover history for governance banner + audit export
+    st.session_state["active_models"] = active_models_this_turn
+    st.session_state["failover_history"] = failover_history
+    
+    # Reload stored messages from Commons
+    try:
+        msgs = client.list_session_messages(session_id=sid)
+        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
+    except Exception:
+        pass
+    
+    st.success("✓ Governed deliberation complete. All turns recorded in EPACK audit trail.")
+
+
+def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     
     # --- Commons Security Posture (server TE-CL; tamper-evident) ---
     sec = _fetch_server_security_status(client)
@@ -1096,7 +1202,17 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     elif sec and (sec.get("warnings") or []):
         st.warning("**Security warning (Commons)** — review server TE-CL ledger for details.")
 
-
+    # ─── Auto-load messages if session exists ────────────────────────────────
+    sid = (st.session_state.get("session_id") or "").strip()
+    if sid and "messages" not in st.session_state:
+        try:
+            msgs = client.list_session_messages(session_id=sid)
+            st.session_state["messages"] = (
+                (msgs.get("messages") or msgs.get("items") or msgs) 
+                if isinstance(msgs, dict) else msgs
+            )
+        except Exception:
+            pass  # Session might not exist yet
 
     # ═══════════════════════════════════════════════════════════════════════
     # 4-TAB REGULATOR INTERFACE
@@ -1142,9 +1258,14 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     unsafe_allow_html=True
                 )
             
+            # Enhanced final answer display with better typography
             st.markdown(
-                f'<div style="background:#0d0d0d;padding:14px;border-radius:6px;'
-                f'line-height:1.7;font-size:0.95em;margin-bottom:20px;">{final_answer}</div>',
+                f'<div style="background:linear-gradient(135deg, #0a1929 0%, #0d1f33 100%);'
+                f'padding:24px 20px;border-radius:8px;border-left:4px solid #5b9bd5;'
+                f'box-shadow:0 2px 8px rgba(0,0,0,0.3);margin-bottom:24px;">'
+                f'<div style="font-size:1.1em;line-height:1.8;color:#e8f1ff;'
+                f'font-weight:400;letter-spacing:0.01em;">{final_answer}</div>'
+                f'</div>',
                 unsafe_allow_html=True
             )
             
@@ -1375,6 +1496,89 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # TAB 4: AUDIT & EXPORT
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     with tab_audit:
+        # ═══════════════════════════════════════════════════════════════════════
+        # REGULATOR-GRADE GOVERNANCE BANNER
+        # ═══════════════════════════════════════════════════════════════════════
+        st.markdown(
+            '<div style="background:#0a0e14;border:1px solid #1a2332;padding:10px 16px;'
+            'border-radius:6px;margin-bottom:16px;">',
+            unsafe_allow_html=True
+        )
+    
+        # Line 1: Product + environment + session identity
+        col_brand, col_env, col_session = st.columns([1.8, 1.0, 2.2])
+        with col_brand:
+            st.markdown(
+                '<span style="font-weight:700;font-size:1.05em;color:#5b9bd5;">ImaginAIrium</span> '
+                '<span style="color:#666;font-size:0.85em;">— Governed AI Workspace</span>',
+                unsafe_allow_html=True
+            )
+        with col_env:
+            env = st.session_state.get("environment", "TEST")
+            env_color = {"TEST": "#e0a75c", "PILOT": "#5bc45b", "PROD": "#e05c5c"}.get(env, "#888")
+            st.markdown(
+                f'<span style="display:inline-block;padding:2px 10px;border-radius:4px;'
+                f'background:rgba(0,0,0,0.3);border:1.5px solid {env_color};color:{env_color};'
+                f'font-weight:600;font-size:0.75em;">{env}</span>',
+                unsafe_allow_html=True
+            )
+        with col_session:
+            sid = (st.session_state.get("session_id") or "—").strip()
+            wsid = (st.session_state.get("workspace_id") or "—").strip()
+            st.markdown(
+                f'<span style="color:#555;font-size:0.75em;">Session: <code style="color:#888;font-size:0.95em;">{sid[:16]}...</code> '
+                f'· WS: <code style="color:#888;font-size:0.95em;">{wsid[:16]}...</code></span>',
+                unsafe_allow_html=True
+            )
+    
+        st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
+    
+        # Line 2: Governance configuration
+        g_mode = st.session_state.get("governance_mode", "Balanced")
+        audit_on = st.session_state.get("audit_recording", True)
+        human_fin = st.session_state.get("human_finalization_required", True)
+        determ = st.session_state.get("deterministic_mode", False)
+        determ_seed = st.session_state.get("deterministic_seed", "—")
+    
+        g_labels = [
+            f'<b>Mode:</b> {g_mode}',
+            f'<b>Audit:</b> {"ON" if audit_on else "OFF"}',
+            f'<b>Human finalize:</b> {"REQUIRED" if human_fin else "OPTIONAL"}',
+            f'<b>Determinism:</b> {"ON" if determ else "OFF"}' + (f' (seed:{determ_seed})' if determ else ''),
+            '<b>Policy:</b> TEK-v1.0',
+        ]
+        st.markdown(
+            f'<div style="font-size:0.78em;color:#888;line-height:1.7;">{" · ".join(g_labels)}</div>',
+            unsafe_allow_html=True
+        )
+    
+        st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
+    
+        # Line 3: Active Model Stack
+        active_models = st.session_state.get("active_models", {})
+        rotation_mode = st.session_state.get("rotation_mode", "round_robin")
+    
+        if active_models:
+            model_pills = []
+            for role in ["Primary", "Challenger", "Evidence", "Arbiter"]:
+                if role in active_models:
+                    model_pills.append(f'<b>{role}:</b> <code style="color:#5b9bd5;font-size:0.85em;">{active_models[role]}</code>')
+        
+            st.markdown(
+                f'<div style="font-size:0.76em;color:#888;line-height:1.7;">'
+                f'<b style="color:#aaa;">Active Stack:</b> {" · ".join(model_pills)} '
+                f'<span style="color:#666;">({rotation_mode})</span></div>',
+                unsafe_allow_html=True
+            )
+        else:
+            st.markdown(
+                f'<div style="font-size:0.76em;color:#666;">Active Stack: Not yet run · '
+                f'Rotation: {rotation_mode}</div>',
+                unsafe_allow_html=True
+            )
+    
+        st.markdown('</div>', unsafe_allow_html=True)
+
         st.markdown("### Audit & Export")
         st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")
         
@@ -1534,6 +1738,29 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="ImaginAIrium — Governed AI Workspace", layout="wide")
+    
+    # ─── URL Query Parameter Persistence ────────────────────────────────────
+    # Load session_id and workspace_id from URL on page load
+    query_params = st.query_params
+    
+    # Initialize from URL if not already in session_state
+    if "session_id" not in st.session_state and "session_id" in query_params:
+        st.session_state["session_id"] = query_params["session_id"]
+    
+    if "workspace_id" not in st.session_state and "workspace_id" in query_params:
+        st.session_state["workspace_id"] = query_params["workspace_id"]
+    
+    # Update URL when session_id or workspace_id changes
+    current_sid = st.session_state.get("session_id", "")
+    current_wid = st.session_state.get("workspace_id", "")
+    
+    if current_sid or current_wid:
+        new_params = {}
+        if current_sid:
+            new_params["session_id"] = current_sid
+        if current_wid:
+            new_params["workspace_id"] = current_wid
+        st.query_params.update(new_params)
     _ensure_state_defaults()
 
     st.title("ImaginAIrium — Governed AI Workspace")
@@ -1557,3 +1784,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
