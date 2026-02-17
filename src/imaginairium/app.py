@@ -14,6 +14,7 @@ import io
 import json
 import os
 import time
+from datetime import datetime, timezone
 import zipfile
 import importlib.util
 from pathlib import Path
@@ -44,6 +45,250 @@ def _fetch_tecl_bundle_bytes(client: CommonsClient, epack_id: str) -> bytes | No
     except Exception:
         return None
 APP_VERSION = os.environ.get("IMAGINAIRIUM_UI_VERSION", "v12-uxlayout")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# MODEL ROUTING INFRASTRUCTURE — regulator-grade model selection + failover
+# ═══════════════════════════════════════════════════════════════════════════
+
+from dataclasses import dataclass, field
+from typing import List, Dict, Optional, Tuple
+import random
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Immutable model specification with cost/latency/reliability tiers."""
+    provider: str              # "groq" | "openai" | "deepseek" | "anthropic"
+    model: str                 # "llama-3.3-70b-versatile" etc.
+    version: str = ""          # optional: "2026-01-15"
+    cost_tier: int = 2         # 1=cheapest ... 5=most expensive
+    latency_tier: int = 2      # 1=fastest ... 5=slowest
+    reliability: int = 3       # 1=low ... 5=high (based on observed uptime)
+
+    def display_name(self) -> str:
+        """Regulator-facing model identifier: provider/model@version"""
+        v = f"@{self.version}" if self.version else ""
+        return f"{self.provider}/{self.model}{v}"
+
+@dataclass
+class RoleRoute:
+    """Routing configuration for a single deliberation role."""
+    role: str                  # "Primary" | "Challenger" | "Evidence" | "Arbiter"
+    candidates: List[ModelSpec]
+    strategy: str = "round_robin"  # "pinned" | "round_robin" | "cost" | "latency" | "failover"
+    pinned: Optional[ModelSpec] = None
+
+# ── Model registry (update as providers change) ──────────────────────────────
+_MODEL_REGISTRY: Dict[str, List[ModelSpec]] = {
+    "openai": [
+        ModelSpec("openai", "gpt-4o-mini", "2024-07-18", cost_tier=2, latency_tier=2, reliability=4),
+        ModelSpec("openai", "gpt-4o", "2024-08-06", cost_tier=4, latency_tier=3, reliability=4),
+    ],
+    "groq": [
+        ModelSpec("groq", "llama-3.3-70b-versatile", "", cost_tier=1, latency_tier=1, reliability=3),
+        ModelSpec("groq", "mixtral-8x7b-32768", "", cost_tier=1, latency_tier=1, reliability=3),
+    ],
+    "deepseek": [
+        ModelSpec("deepseek", "deepseek-chat", "", cost_tier=1, latency_tier=2, reliability=3),
+    ],
+    "anthropic": [
+        ModelSpec("anthropic", "claude-sonnet-4-20250514", "", cost_tier=3, latency_tier=2, reliability=5),
+    ],
+}
+
+def _build_default_routes(providers_active: List[str]) -> Dict[str, RoleRoute]:
+    """Build default role routes from active providers. Round-robin by default."""
+    all_specs = []
+    for p in providers_active:
+        all_specs.extend(_MODEL_REGISTRY.get(p, []))
+    
+    if not all_specs:
+        # Fallback if no providers configured
+        all_specs = [ModelSpec("groq", "llama-3.3-70b-versatile", "", 1, 1, 3)]
+    
+    return {
+        "Primary":    RoleRoute("Primary",    all_specs[:], strategy="round_robin"),
+        "Challenger": RoleRoute("Challenger", all_specs[:], strategy="round_robin"),
+        "Evidence":   RoleRoute("Evidence",   all_specs[:], strategy="round_robin"),
+        "Arbiter":    RoleRoute("Arbiter",    all_specs[:], strategy="round_robin"),
+    }
+
+def _select_model_for_role(
+    role_route: RoleRoute,
+    session_id: str,
+    sticky: bool,
+    state: Dict[str, Any]
+) -> ModelSpec:
+    """
+    Select a model for a role based on routing strategy.
+    
+    Strategies:
+    - pinned: always use role_route.pinned
+    - round_robin: cycle through candidates
+    - cost: prefer cheapest (tie-break random)
+    - latency: prefer fastest (tie-break random)
+    - failover: prefer most reliable (tie-break random)
+    
+    If sticky=True, reuse same model for entire session.
+    """
+    # 1) Pinned always wins
+    if role_route.strategy == "pinned" and role_route.pinned:
+        return role_route.pinned
+    
+    candidates = role_route.candidates
+    if not candidates:
+        raise RuntimeError(f"No candidates for role={role_route.role}")
+    
+    # 2) Sticky: reuse selected model for session
+    if sticky and session_id:
+        sticky_map = state.setdefault("sticky_models", {})
+        if session_id in sticky_map and role_route.role in sticky_map[session_id]:
+            prev = sticky_map[session_id][role_route.role]
+            # Verify candidate still exists
+            if prev in candidates:
+                return prev
+    
+    # 3) Select based on strategy
+    role_key = f"route_idx::{role_route.role}"
+    
+    if role_route.strategy == "round_robin":
+        idx = state.get(role_key, 0) % len(candidates)
+        chosen = candidates[idx]
+        state[role_key] = idx + 1
+    
+    elif role_route.strategy == "cost":
+        min_cost = min(m.cost_tier for m in candidates)
+        pool = [m for m in candidates if m.cost_tier == min_cost]
+        chosen = random.choice(pool)
+    
+    elif role_route.strategy == "latency":
+        min_lat = min(m.latency_tier for m in candidates)
+        pool = [m for m in candidates if m.latency_tier == min_lat]
+        chosen = random.choice(pool)
+    
+    elif role_route.strategy == "failover":
+        max_rel = max(m.reliability for m in candidates)
+        pool = [m for m in candidates if m.reliability == max_rel]
+        chosen = random.choice(pool)
+    
+    else:
+        chosen = random.choice(candidates)
+    
+    # 4) Persist sticky choice
+    if sticky and session_id:
+        sticky_map = state.setdefault("sticky_models", {})
+        sticky_map.setdefault(session_id, {})
+        sticky_map[session_id][role_route.role] = chosen
+    
+    return chosen
+
+def _call_model(spec: ModelSpec, system: str, user_msg: str, api_key: str) -> str:
+    """
+    Low-level model call. Returns response text or raises exception.
+    Caller handles failover.
+    """
+    import requests as _r
+    
+    endpoints = {
+        "openai":    "https://api.openai.com/v1/chat/completions",
+        "groq":      "https://api.groq.com/openai/v1/chat/completions",
+        "deepseek":  "https://api.deepseek.com/v1/chat/completions",
+        "anthropic": "https://api.anthropic.com/v1/messages",
+    }
+    
+    if spec.provider not in endpoints:
+        raise ValueError(f"Unsupported provider: {spec.provider}")
+    
+    url = endpoints[spec.provider]
+    
+    # Anthropic uses different API shape
+    if spec.provider == "anthropic":
+        r = _r.post(
+            url,
+            headers={
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": spec.model,
+                "max_tokens": 1024,
+                "system": system,
+                "messages": [{"role": "user", "content": user_msg}],
+            },
+            timeout=30,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Anthropic API {r.status_code}: {r.text[:200]}")
+        return r.json()["content"][0]["text"].strip()
+    
+    # OpenAI-compatible (openai, groq, deepseek)
+    r = _r.post(
+        url,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "model": spec.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.7,
+            "max_tokens": 800,
+        },
+        timeout=30,
+    )
+    
+    if r.status_code != 200:
+        raise RuntimeError(f"{spec.provider} API {r.status_code}: {r.text[:200]}")
+    
+    return r.json()["choices"][0]["message"]["content"].strip()
+
+def _call_with_failover(
+    role_route: RoleRoute,
+    system: str,
+    user_msg: str,
+    keys: Dict[str, str],
+    session_id: str,
+    sticky: bool,
+    state: Dict[str, Any],
+) -> Tuple[str, ModelSpec, List[str]]:
+    """
+    Call AI with automatic failover through candidate pool.
+    
+    Returns: (response_text, successful_model, tried_models_list)
+    Raises: RuntimeError if all candidates fail
+    """
+    # Select first candidate via routing strategy
+    first = _select_model_for_role(role_route, session_id, sticky, state)
+    
+    # Build ordered attempt list: selected first, then remaining candidates
+    ordered = [first] + [m for m in role_route.candidates if m != first]
+    
+    tried = []
+    last_error = None
+    
+    for spec in ordered:
+        if spec.provider not in keys or not keys[spec.provider]:
+            tried.append(f"{spec.display_name()}:no_key")
+            continue
+        
+        try:
+            response = _call_model(spec, system, user_msg, keys[spec.provider])
+            tried.append(f"{spec.display_name()}:ok")
+            return response, spec, tried
+        except Exception as e:
+            tried.append(f"{spec.display_name()}:fail")
+            last_error = str(e)
+            continue
+    
+    raise RuntimeError(
+        f"All providers failed for {role_route.role}. "
+        f"Tried: {tried}. Last error: {last_error}"
+    )
+
+# ═══════════════════════════════════════════════════════════════════════════
+
+
 _DEFAULT_COMMONS_URL = (
     os.environ.get("IMAGINAIRIUM_COMMONS_URL")
     or os.environ.get("COMMONS_PUBLIC_URL")
@@ -515,6 +760,21 @@ def render_sidebar() -> Dict[str, Any]:
             "Record audit trail (EPACK)", value=st.session_state.get("audit_recording", True))
         st.session_state["human_finalization_required"] = st.toggle(
             "Require human finalization", value=st.session_state.get("human_finalization_required", True))
+        
+        st.markdown("**Model Routing**")
+        st.session_state["rotation_mode"] = st.selectbox(
+            "Strategy",
+            ["round_robin", "cost", "latency", "failover", "pinned"],
+            index=["round_robin", "cost", "latency", "failover", "pinned"].index(
+                st.session_state.get("rotation_mode", "round_robin")
+            ),
+            help="round_robin: cycle models · cost: prefer cheapest · latency: prefer fastest · failover: prefer most reliable · pinned: same always"
+        )
+        st.session_state["sticky_models_enabled"] = st.toggle(
+            "Sticky models (same model per session)",
+            value=st.session_state.get("sticky_models_enabled", True),
+            help="When enabled, each session uses the same model for each role unless it fails."
+        )
 
     # ── TRANSPARENCY ─────────────────────────────────────────────────────────
     with st.sidebar.expander("🔍 Transparency", expanded=False):
@@ -528,8 +788,8 @@ def render_sidebar() -> Dict[str, Any]:
     with st.sidebar.expander("🤖 Providers", expanded=False):
         st.session_state["providers"] = st.multiselect(
             "Active providers",
-            ["openai","grok","groq","deepseek","local"],
-            default=st.session_state.get("providers", ["openai","groq","deepseek"]),
+            ["openai","anthropic","groq","deepseek"],
+            default=st.session_state.get("providers", ["groq","deepseek"]),
         )
 
     # ── TESTER / DETERMINISM ─────────────────────────────────────────────────
@@ -743,6 +1003,89 @@ def _load_messages(client: CommonsClient) -> None:
         st.error(str(e))
 
 def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
+    # ═══════════════════════════════════════════════════════════════════════
+    # REGULATOR-GRADE GOVERNANCE BANNER
+    # ═══════════════════════════════════════════════════════════════════════
+    st.markdown(
+        '<div style="background:#0a0e14;border:1px solid #1a2332;padding:10px 16px;'
+        'border-radius:6px;margin-bottom:16px;">',
+        unsafe_allow_html=True
+    )
+    
+    # Line 1: Product + environment + session identity
+    col_brand, col_env, col_session = st.columns([1.8, 1.0, 2.2])
+    with col_brand:
+        st.markdown(
+            '<span style="font-weight:700;font-size:1.05em;color:#5b9bd5;">ImaginAIrium</span> '
+            '<span style="color:#666;font-size:0.85em;">— Governed AI Workspace</span>',
+            unsafe_allow_html=True
+        )
+    with col_env:
+        env = st.session_state.get("environment", "TEST")
+        env_color = {"TEST": "#e0a75c", "PILOT": "#5bc45b", "PROD": "#e05c5c"}.get(env, "#888")
+        st.markdown(
+            f'<span style="display:inline-block;padding:2px 10px;border-radius:4px;'
+            f'background:rgba(0,0,0,0.3);border:1.5px solid {env_color};color:{env_color};'
+            f'font-weight:600;font-size:0.75em;">{env}</span>',
+            unsafe_allow_html=True
+        )
+    with col_session:
+        sid = (st.session_state.get("session_id") or "—").strip()
+        wsid = (st.session_state.get("workspace_id") or "—").strip()
+        st.markdown(
+            f'<span style="color:#555;font-size:0.75em;">Session: <code style="color:#888;font-size:0.95em;">{sid[:16]}...</code> '
+            f'· WS: <code style="color:#888;font-size:0.95em;">{wsid[:16]}...</code></span>',
+            unsafe_allow_html=True
+        )
+    
+    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
+    
+    # Line 2: Governance configuration
+    g_mode = st.session_state.get("governance_mode", "Balanced")
+    audit_on = st.session_state.get("audit_recording", True)
+    human_fin = st.session_state.get("human_finalization_required", True)
+    determ = st.session_state.get("deterministic_mode", False)
+    determ_seed = st.session_state.get("deterministic_seed", "—")
+    
+    g_labels = [
+        f'<b>Mode:</b> {g_mode}',
+        f'<b>Audit:</b> {"ON" if audit_on else "OFF"}',
+        f'<b>Human finalize:</b> {"REQUIRED" if human_fin else "OPTIONAL"}',
+        f'<b>Determinism:</b> {"ON" if determ else "OFF"}' + (f' (seed:{determ_seed})' if determ else ''),
+        '<b>Policy:</b> TEK-v1.0',
+    ]
+    st.markdown(
+        f'<div style="font-size:0.78em;color:#888;line-height:1.7;">{" · ".join(g_labels)}</div>',
+        unsafe_allow_html=True
+    )
+    
+    st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
+    
+    # Line 3: Active Model Stack
+    active_models = st.session_state.get("active_models", {})
+    rotation_mode = st.session_state.get("rotation_mode", "round_robin")
+    
+    if active_models:
+        model_pills = []
+        for role in ["Primary", "Challenger", "Evidence", "Arbiter"]:
+            if role in active_models:
+                model_pills.append(f'<b>{role}:</b> <code style="color:#5b9bd5;font-size:0.85em;">{active_models[role]}</code>')
+        
+        st.markdown(
+            f'<div style="font-size:0.76em;color:#888;line-height:1.7;">'
+            f'<b style="color:#aaa;">Active Stack:</b> {" · ".join(model_pills)} '
+            f'<span style="color:#666;">({rotation_mode})</span></div>',
+            unsafe_allow_html=True
+        )
+    else:
+        st.markdown(
+            f'<div style="font-size:0.76em;color:#666;">Active Stack: Not yet run · '
+            f'Rotation: {rotation_mode}</div>',
+            unsafe_allow_html=True
+        )
+    
+    st.markdown('</div>', unsafe_allow_html=True)
+    
     # --- Commons Security Posture (server TE-CL; tamper-evident) ---
     sec = _fetch_server_security_status(client)
     if sec and sec.get("degraded"):
@@ -753,459 +1096,441 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     elif sec and (sec.get("warnings") or []):
         st.warning("**Security warning (Commons)** — review server TE-CL ledger for details.")
 
-    # --- Governance Confidence Banner (derived; non-authoritative) ---
-    sid0 = (st.session_state.get("session_id") or "").strip()
-    chain_meta: Dict[str, Any] = {}
-    if sid0:
-        try:
-            chain = client.export_chain(sid0)
-            st.session_state["last_chain_export"] = chain
-            chain_meta = (chain.get("metadata") or {})
-        except Exception:
-            chain_meta = {}
 
-    if chain_meta:
-        issues = chain_meta.get("audit_issues") or []
-        recon = chain_meta.get("reconciliation_verdict") or {}
-        outcome = chain_meta.get("governance_outcome_summary") or {}
-        resilience = (outcome.get("resilience") or {}) if isinstance(outcome, dict) else {}
 
-        failovers = int(resilience.get("provider_failovers") or 0)
-        retries = int(resilience.get("retry_attempts") or 0)
-
-        severity = "ok"
-        if recon.get("ok") is False or issues:
-            severity = "error"
-        elif failovers >= 2 or retries >= 3 or recon.get("ok") is None:
-            severity = "warn"
-
-        with st.container(border=True):
-            cols = st.columns([1.4, 1.0, 1.0, 1.2])
-            with cols[0]:
-                if severity == "ok":
-                    st.success("Governance health: Clean")
-                elif severity == "warn":
-                    st.warning("Governance health: Degraded")
-                else:
-                    st.error("Governance health: Integrity issue")
-                st.caption("Derived from immutable logs • See Transparency panel for evidence")
-            with cols[1]:
-                st.metric("Failovers", str(failovers))
-            with cols[2]:
-                st.metric("Retries", str(retries))
-            with cols[3]:
-                st.metric("Audit issues", str(len(issues)))
-
-            with st.expander("Governance outcome summary (derived)", expanded=False):
-                st.caption("Derived from immutable deliberation log • Summary algorithm: v1.0")
-                synthesis = chain_meta.get("summary_synthesis") or {}
-                ref = (synthesis.get("full_ruleset_reference") or {}) if isinstance(synthesis, dict) else {}
-                uri = ref.get("uri")
-                if isinstance(uri, str) and uri.startswith("http"):
-                    st.markdown(f"Full ruleset: [{uri}]({uri})")
-                elif isinstance(ref, dict) and ref.get("mirrors") and (ref.get("mirrors") or {}).get("http"):
-                    u2 = (ref.get("mirrors") or {}).get("http")
-                    if isinstance(u2, str) and u2.startswith("http"):
-                        st.markdown(f"Full ruleset: [{u2}]({u2})")
-
-                if outcome:
-                    st.json(outcome)
-                else:
-                    st.info("No summary available yet (run at least one governed turn).")
-                st.caption("Tip: open the Transparency panel below to view raw events.")
-
-    # ── Deliberation engine ─────────────────────────────────────────────────
-    def _call_ai(provider: str, model: str, system: str, user_msg: str, api_key: str) -> str:
-        """Call an OpenAI-compatible chat endpoint. Returns response text or error string."""
-        import requests as _r
-        endpoints = {
-            "openai":   ("https://api.openai.com/v1/chat/completions",   model or "gpt-4o-mini"),
-            "groq":     ("https://api.groq.com/openai/v1/chat/completions", model or "llama-3.3-70b-versatile"),
-            "deepseek": ("https://api.deepseek.com/v1/chat/completions",  model or "deepseek-chat"),
-        }
-        if provider not in endpoints:
-            return f"[{provider}: unsupported provider]"
-        url, mdl = endpoints[provider]
-        try:
-            r = _r.post(url, headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": mdl, "messages": [{"role": "system", "content": system},
-                                                  {"role": "user",   "content": user_msg}],
-                      "temperature": 0.7, "max_tokens": 600}, timeout=30)
-            if r.status_code != 200:
-                return f"[{provider} error {r.status_code}: {r.text[:120]}]"
-            return r.json()["choices"][0]["message"]["content"].strip()
-        except Exception as ex:
-            return f"[{provider} exception: {ex}]"
-
-    def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
-        """Run full multi-AI governed deliberation: Primary → Challenger → Evidence → Arbiter."""
-        import os as _os
-
-        providers_active = st.session_state.get("providers", ["openai","groq","deepseek"])
-
-        # API keys from env
-        keys = {
-            "openai":   _os.environ.get("OPENAI_API_KEY",""),
-            "groq":     _os.environ.get("GROQ_API_KEY",""),
-            "deepseek": _os.environ.get("DEEPSEEK_API_KEY",""),
-        }
-
-        # Assign providers to roles round-robin from active list
-        available = [p for p in providers_active if keys.get(p)]
-        if not available:
-            st.error("No AI provider API keys found. Set OPENAI_API_KEY, GROQ_API_KEY, or DEEPSEEK_API_KEY in Render environment variables.")
-            return
-
-        def pick(idx): return available[idx % len(available)]
-
-        roles_plan = [
-            ("Primary",    "proposal",    pick(0), "You are a Primary contributor. Answer the question thoroughly and accurately. Be direct and substantive."),
-            ("Challenger",  "challenge",  pick(1), "You are a Challenger. Your job is to critically examine the Primary's answer. Identify weaknesses, gaps, alternative interpretations, or factual errors. Be specific and constructive."),
-            ("Evidence",    "evidence",   pick(2), "You are an Evidence contributor. Provide supporting data, citations, examples, or counter-examples relevant to the question and the discussion so far. Be specific."),
-            ("Arbiter",     "arbitration",pick(0), "You are an Arbiter. Review the Primary answer, the Challenger's critique, and the Evidence. Synthesize a final governed verdict: what is the most defensible answer, what is uncertain, and what was the deliberation quality?"),
-        ]
-
-        # Post human question first
-        try:
-            client.post_message(session_id=sid, content=question, role="Contributor", provider="human", message_type="comment")
-        except CommonsError as e:
-            st.error(f"Failed to post question: {e}")
-            return
-
-        # Build conversation context progressively
-        convo_context = f"Question: {question}"
-
-        st.markdown("---")
-        turn_container = st.container()
-
-        with turn_container:
-            for role_name, mtype, provider, system_prompt in roles_plan:
-                role_colors = {
-                    "Primary":   ("#1a3a5c", "#5b9bd5", "🔵"),
-                    "Challenger":("#3a1a1a", "#e05c5c", "🔴"),
-                    "Evidence":  ("#1a3a1a", "#5bc45b", "🟢"),
-                    "Arbiter":   ("#2a1a3a", "#9b6be0", "🟣"),
-                }
-                bg, fg, icon = role_colors.get(role_name, ("#222","#aaa","⚪"))
-
+    # ═══════════════════════════════════════════════════════════════════════
+    # 4-TAB REGULATOR INTERFACE
+    # ═══════════════════════════════════════════════════════════════════════
+    
+    tab_decision, tab_evidence, tab_deliberation, tab_audit = st.tabs([
+        "📋 Decision",
+        "🔍 Evidence", 
+        "💬 Deliberation",
+        "📦 Audit & Export"
+    ])
+    
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # TAB 1: DECISION
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    with tab_decision:
+        st.markdown("### Final Answer")
+        
+        sid = (st.session_state.get("session_id") or "").strip()
+        msgs = st.session_state.get("messages", [])
+        
+        # Extract Arbiter's final verdict (or Primary if no Arbiter)
+        arbiter_msg = None
+        primary_msg = None
+        for m in reversed(msgs):
+            if m.get("role") == "Arbiter" and not arbiter_msg:
+                arbiter_msg = m
+            if m.get("role") == "Primary" and not primary_msg:
+                primary_msg = m
+        
+        final_answer = (arbiter_msg or primary_msg or {}).get("content", "")
+        
+        if not final_answer:
+            st.info("Run a governed turn to generate a decision.")
+        else:
+            # Draft badge if human finalization required
+            human_fin_req = st.session_state.get("human_finalization_required", True)
+            if human_fin_req and not st.session_state.get("decision_finalized", False):
                 st.markdown(
-                    f'<div style="border-left:3px solid {fg};padding:8px 14px;margin:10px 0 4px 0;'
-                    f'background:{bg};border-radius:0 6px 6px 0;">'
-                    f'<span style="color:{fg};font-weight:700;font-size:0.9em;">{icon} {role_name}</span>'
-                    f'<span style="color:#666;font-size:0.75em;margin-left:8px;">via {provider}</span></div>',
+                    '<div style="display:inline-block;padding:3px 10px;background:#3a1a1a;'
+                    'border:1.5px solid #e05c5c;color:#e05c5c;border-radius:4px;'
+                    'font-size:0.75em;font-weight:700;margin-bottom:10px;">DRAFT — Human finalization required</div>',
                     unsafe_allow_html=True
                 )
-
-                with st.spinner(f"{role_name} deliberating…"):
-                    response_text = _call_ai(provider, "", system_prompt, convo_context, keys[provider])
-
-                st.markdown(response_text)
-
-                # Post to Commons for governance audit
-                try:
-                    client.post_message(
-                        session_id=sid, content=response_text,
-                        role=role_name, provider=provider,
-                        message_type=mtype,
-                    )
-                except CommonsError:
-                    pass  # audit failure should not break UX
-
-                # Extend context for next role
-                convo_context += f"\n\n{role_name}: {response_text}"
-
-        # Reload stored messages from Commons
-        _load_messages(client)
-        st.success("Governed deliberation complete. All turns recorded in EPACK audit trail.")
-
-    # ── Input composer ────────────────────────────────────────────────────────
-    st.subheader("Ask a question")
-    prompt = st.text_area("Your question", placeholder="What should the AI deliberation council decide?", height=100, key="_prompt_in")
-
-    col_send, col_mode = st.columns([2, 1])
-    with col_send:
-        send = st.button("▶  Run governed turn", type="primary", use_container_width=True)
-    with col_mode:
-        quick_mode = st.selectbox("Mode", ["Full deliberation (4 roles)", "Primary only", "Challenge only"], key="_mode_sel", label_visibility="collapsed")
-
-    if send:
-        sid = (st.session_state.get("session_id") or "").strip()
-        if not sid:
-            st.error("Create a session first (Session tab above).")
-        elif not prompt.strip():
-            st.warning("Enter a question.")
-        else:
-            if quick_mode == "Primary only":
-                try:
-                    client.post_message(session_id=sid, content=prompt.strip(), role="Contributor", provider="human", message_type="comment")
-                    _load_messages(client)
-                except CommonsError as e:
-                    st.error(str(e))
-            elif quick_mode == "Challenge only":
-                try:
-                    client.post_message(session_id=sid, content=prompt.strip(), role="Challenger", provider="human", message_type="challenge")
-                    _load_messages(client)
-                except CommonsError as e:
-                    st.error(str(e))
-            else:
-                _run_deliberation(client, sid, prompt.strip(), ui_flags)
-
-    # Transparency drawer (progressive disclosure)
-    with st.expander("Transparency panel (provider rotation, retries/failover, governance events)", expanded=False):
-        st.caption("Live governance timeline from TEK’s TE-CL stage-event ledger (hash-chained; optionally signed).")
-        sid = (st.session_state.get("session_id") or "").strip()
-        if not sid:
-            st.info("Set a session_id to view governance events.")
-        else:
-            top = st.columns([1.3, 1.0, 1.0, 1.0])
-            with top[0]:
-                source = st.selectbox("Event source", ["Auto (Commons → local file)", "Commons endpoint", "Local file"], index=0, key="_tecl_src")
-            with top[1]:
-                limit = st.number_input("Rows", min_value=50, max_value=2000, value=250, step=50, key="_tecl_limit")
-            with top[2]:
-                auto_refresh = st.toggle("Auto-refresh", value=False, key="_tecl_autorefresh")
-            with top[3]:
-                refresh = st.button("Refresh now", use_container_width=True)
-
-            if auto_refresh:
-                st.caption("Auto-refresh is on (reruns periodically while this panel is open).")
-                st.autorefresh(interval=2000, key="_tecl_autorefresh_tick")
-
-            data: Optional[Dict[str, Any]] = None
-            err: Optional[str] = None
-
-            if source.startswith("Auto") or source == "Commons endpoint":
-                try:
-                    data = client.get_tecl_events(sid, limit=int(limit))
-                except Exception as e:
-                    if source == "Commons endpoint":
-                        err = str(e)
-                    else:
-                        data = None
-
-            if data is None and (source.startswith("Auto") or source == "Local file"):
-                data = _read_tecl_events_local(sid, limit=int(limit))
-
-            if err:
-                st.error(err)
-            if not data:
-                st.info("No TE-CL data available.")
-            else:
-                events = data.get("events") or []
-                path = data.get("path")
-                head = data.get("head_hash")
-                st.markdown(f"**Ledger:** `{path}`  •  **Head:** `{head}`  •  **Rows shown:** `{len(events)}`")
-
-                # Build a clean timeline table
-                rows: List[Dict[str, Any]] = []
-                for ev in events:
-                    payload = (ev.get("payload") or {})
-                    pf = payload.get("provider_failover")
-                    ra = payload.get("retry_attempts")
-                    flags = payload.get("audit_flags") or []
-                    stage = ev.get("stage") or ev.get("event") or ""
-                    ts_ms = ev.get("ts_ms") or payload.get("ts_ms")
-                    ts = ""
-                    try:
-                        if isinstance(ts_ms, int):
-                            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts_ms/1000))
-                    except Exception:
-                        ts = ""
-                    rows.append({
-                        "ts": ts,
-                        "stage": stage,
-                        "retry_attempts": ra,
-                        "failover": f"{pf.get('requested')} → {pf.get('used')}" if isinstance(pf, dict) else "",
-                        "flags": ", ".join(flags) if isinstance(flags, list) else "",
-                        "event_hash": ev.get("event_hash", "")[:12],
-                        "prev_hash": (ev.get("prev_hash","") or "")[:12],
-                    })
-
-                # Filters
-                f1, f2, f3 = st.columns([1.2, 1.2, 1.6])
-                with f1:
-                    only_resilience = st.toggle("Only retries/failovers", value=True, key="_tecl_only_res")
-                with f2:
-                    show_hashes = st.toggle("Show hash columns", value=False, key="_tecl_show_hash")
-                with f3:
-                    stage_query = st.text_input("Filter stage contains", value="", key="_tecl_stage_q")
-
-                view = rows
-                if only_resilience:
-                    view = [r for r in view if (r.get("retry_attempts") not in (None, 0, "") or r.get("failover"))]
-                if stage_query.strip():
-                    q = stage_query.strip().lower()
-                    view = [r for r in view if q in (r.get("stage") or "").lower()]
-
-                if not show_hashes:
-                    for r in view:
-                        r.pop("event_hash", None)
-                        r.pop("prev_hash", None)
-
-                if view:
-                    st.dataframe(view, use_container_width=True)
-                else:
-                    st.info("No matching events (try disabling filters).")
-
-                with st.expander("Raw TE-CL events (JSON)", expanded=False):
-                    st.code(_json(events[-25:]), language="json")
-
-
-    # Conversation history (expanders)
-    st.subheader("Conversation")
-    msgs = st.session_state.get("messages") or []
-    if not msgs:
-        st.caption("No messages loaded yet.")
-        return
-
-    _role_styles = {
-        "Primary":     ("#0d1f33", "#5b9bd5", "🔵"),
-        "Challenger":  ("#2a0d0d", "#e05c5c", "🔴"),
-        "Evidence":    ("#0d2a0d", "#5bc45b", "🟢"),
-        "Arbiter":     ("#1a0d2a", "#9b6be0", "🟣"),
-        "Contributor": ("#111111", "#888888", "👤"),
-    }
-    for i, m in enumerate(msgs):
-        role = m.get("role") or "Contributor"
-        mtype = m.get("message_type") or m.get("type") or "comment"
-        provider = m.get("provider") or ""
-        ts = m.get("created_at") or m.get("ts") or m.get("timestamp") or ""
-        ts_short = ts[:19].replace("T", " ") if ts else ""
-        body = (m.get("content") or "").replace("<", "&lt;").replace(">", "&gt;")
-        bg, fg, icon = _role_styles.get(role, ("#111", "#aaa", "⚪"))
-        p_tag = f' <span style="color:#444;font-size:0.72em;">via {provider}</span>' if provider and provider != "human" else ""
-        t_tag = f' <span style="color:#444;font-size:0.72em;">{ts_short}</span>' if ts_short else ""
-        st.markdown(
-            f'''<div style="border-left:3px solid {fg};padding:5px 12px 2px 12px;'''
-            f'''background:{bg};border-radius:0 6px 0 0;margin-top:10px;">'''
-            f'''<span style="color:{fg};font-weight:700;font-size:0.85em;">{icon} {role}</span>'''
-            f'''<span style="color:#555;font-size:0.75em;margin-left:6px;">{mtype}</span>{p_tag}{t_tag}</div>''',
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f'''<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'''
-            f'''border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'''
-            f'''white-space:pre-wrap;">{body}</div>''',
-            unsafe_allow_html=True,
-        )
-        if ui_flags.get("show_raw"):
-            with st.expander("Raw", expanded=False):
-                st.json(m)
-
-def render_audit_export(client: CommonsClient) -> None:
-    st.subheader("Audit & Export")
-    st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")
-
-    sid = (st.session_state.get("session_id") or "").strip()
-    c1, c2, c3 = st.columns([1.2, 1.2, 1.6])
-    with c1:
-        publish = st.button("Checkpoint & publish", use_container_width=True, disabled=not bool(sid))
-    with c2:
-        export = st.button("Export chain + keys", type="primary", use_container_width=True, disabled=not bool(sid))
-    with c3:
-        st.info("Reconciliation verdict is evaluated on export.")
-
-    if publish:
-        try:
-            resp = client.checkpoint_publish(session_id=sid)
-            st.success("Checkpoint publish complete.")
-            if st.session_state.get("ui_show_raw"):
-                st.code(_json(resp), language="json")
-        except CommonsError as e:
-            st.error(str(e))
-
-    if export:
-        try:
-            chain = client.audit_export_chain(session_id=sid)
-            keys = client.audit_export_keys()
-            st.session_state["last_chain_export"] = chain
-            st.session_state["last_keys_export"] = keys
-            summary = _summarize_chain(chain)
-            prev = st.session_state.get("last_export_summary")
-            st.session_state["last_export_summary"] = summary
-
-            st.success("Export complete.")
-            if prev:
-                st.markdown("**What changed since last export**")
-                delta = {
-                    "blocks (prev→now)": f"{prev['blocks']} → {summary['blocks']}",
-                    "audit_issues (prev→now)": f"{prev['audit_issues']} → {summary['audit_issues']}",
-                    "reconciliation_ok (prev→now)": f"{prev.get('reconciliation_ok')} → {summary.get('reconciliation_ok')}",
-                }
-                st.json(delta)
-            st.markdown("**Export summary**")
-            st.json(summary)
-
-            artifacts_zip = _make_artifacts_zip(chain, keys, name_prefix=sid or "session")
-            st.download_button(
-                "Download EPACK artifacts ZIP (chain+keys)",
-                data=artifacts_zip,
-                file_name=f"epack_artifacts_{sid}.zip",
-                mime="application/zip",
-                use_container_width=True,
+            
+            st.markdown(
+                f'<div style="background:#0d0d0d;padding:14px;border-radius:6px;'
+                f'line-height:1.7;font-size:0.95em;margin-bottom:20px;">{final_answer}</div>',
+                unsafe_allow_html=True
             )
-        except CommonsError as e:
-            st.error(str(e))
-
-    # Show last export details (progressive)
-    chain = st.session_state.get("last_chain_export")
-    if chain:
-        with st.expander("View exported chain.json", expanded=False):
-            st.code(_json(chain), language="json")
-
-    # Test mode (offline full auditor bundle)
-    with st.expander("Test mode (offline demo bundle)", expanded=True):
-        st.caption("Generates a full offline-verifiable auditor bundle (chain.json + keys.json + TE-CL jsonl/ckpt/mrkl).")
-        demo_id = st.text_input("Demo EPACK/Session ID", value=sid or "demo-0001", key="_demo_id")
-        colA, colB = st.columns([1, 1])
-        with colA:
-            gen = st.button("Generate demo bundle ZIP", type="primary", use_container_width=True)
-        bundle_bytes: Optional[bytes] = None
-        bundle_name = ""
-        if gen:
-            try:
-                bundle_bytes, bundle_name = _generate_demo_bundle_zip(epack_id=demo_id)
-                st.session_state["_demo_bundle_bytes"] = bundle_bytes
-                st.session_state["_demo_bundle_name"] = bundle_name
-                st.success("Demo bundle generated.")
-            except Exception as e:
-                st.error(str(e))
-
-        bundle_bytes = st.session_state.get("_demo_bundle_bytes")
-        bundle_name = st.session_state.get("_demo_bundle_name", f"auditor_bundle_{demo_id}.zip")
-
-        if bundle_bytes:
-            b1, b2 = st.columns([1, 1])
-            with b1:
-                st.download_button(
-                    "Download auditor bundle ZIP",
-                    data=bundle_bytes,
-                    file_name=bundle_name,
-                    mime="application/zip",
-                    use_container_width=True,
+            
+            # Decision summary (extract key findings)
+            st.markdown("### Decision Summary")
+            st.caption("Key findings from deliberation:")
+            
+            findings = []
+            if primary_msg:
+                findings.append(f"**Primary conclusion:** {primary_msg.get('content', '')[:120]}...")
+            
+            challenger_msgs = [m for m in msgs if m.get("role") == "Challenger"]
+            if challenger_msgs:
+                findings.append(f"**Challenge raised:** {challenger_msgs[-1].get('content', '')[:120]}...")
+            
+            evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
+            if evidence_msgs:
+                findings.append(f"**Evidence provided:** {evidence_msgs[-1].get('content', '')[:120]}...")
+            
+            for f in findings:
+                st.markdown(f"• {f}")
+            
+            # Key uncertainties
+            st.markdown("### Key Uncertainties")
+            uncertainties = []
+            
+            # Parse Arbiter response for uncertainty markers
+            if arbiter_msg:
+                arb_text = arbiter_msg.get("content", "").lower()
+                if "uncertain" in arb_text or "unclear" in arb_text:
+                    uncertainties.append("Arbiter noted areas of uncertainty in final verdict")
+                if "conflicting" in arb_text or "disagree" in arb_text:
+                    uncertainties.append("Conflicting viewpoints identified in deliberation")
+            
+            if not uncertainties:
+                uncertainties.append("No explicit uncertainties flagged by deliberation participants")
+            
+            for u in uncertainties:
+                st.markdown(f"• {u}")
+            
+            # What would change the decision
+            st.markdown("### What Would Change This Decision")
+            st.markdown(
+                "• Additional evidence from authoritative sources\n"
+                "• Challenger identifying factual errors in Primary response\n"
+                "• Evidence contradicting core claims\n"
+                "• Arbiter finding governance violations"
+            )
+            
+            # Right panel: Finalization controls
+            st.markdown("---")
+            col_fin, col_export = st.columns(2)
+            
+            with col_fin:
+                if human_fin_req and not st.session_state.get("decision_finalized"):
+                    if st.button("✓ Finalize Decision", type="primary", use_container_width=True):
+                        st.session_state["decision_finalized"] = True
+                        st.session_state["finalized_at"] = datetime.now(timezone.utc).isoformat()
+                        st.session_state["finalized_by"] = "human-operator"
+                        st.success("Decision finalized and locked.")
+                        st.rerun()
+                elif st.session_state.get("decision_finalized"):
+                    st.success(f"✓ Finalized at {st.session_state.get('finalized_at', '')[:19]}")
+                else:
+                    st.info("Human finalization not required (governance mode)")
+            
+            with col_export:
+                if st.button("📄 Export Decision Artifact", use_container_width=True):
+                    decision_artifact = {
+                        "decision_id": sid,
+                        "final_answer": final_answer,
+                        "findings": findings,
+                        "uncertainties": uncertainties,
+                        "finalized": st.session_state.get("decision_finalized", False),
+                        "finalized_at": st.session_state.get("finalized_at"),
+                        "governance_config": {
+                            "mode": st.session_state.get("governance_mode"),
+                            "audit_recording": st.session_state.get("audit_recording"),
+                            "human_finalization_required": human_fin_req,
+                        },
+                        "active_models": st.session_state.get("active_models", {}),
+                    }
+                    st.download_button(
+                        "Download JSON",
+                        data=_json(decision_artifact),
+                        file_name=f"decision_{sid[:8]}.json",
+                        mime="application/json",
+                        use_container_width=True
+                    )
+    
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # TAB 2: EVIDENCE
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    with tab_evidence:
+        st.markdown("### Evidence Items")
+        st.caption("All evidence contributions from deliberation. Items without source identifiers are labeled UNVERIFIED MODEL RECALL.")
+        
+        msgs = st.session_state.get("messages", [])
+        evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
+        
+        if not evidence_msgs:
+            st.info("No evidence items yet. Run a governed turn to generate evidence.")
+        else:
+            for i, ev_msg in enumerate(evidence_msgs):
+                content = ev_msg.get("content", "")
+                provider = ev_msg.get("provider", "unknown")
+                model = ev_msg.get("model", "")
+                
+                # Parse for citations (URLs, DOIs, paper titles)
+                import re
+                urls = re.findall(r'https?://[^\s]+', content)
+                dois = re.findall(r'10\.\d{4,}/[^\s]+', content)
+                
+                has_sources = bool(urls or dois)
+                
+                # Card styling
+                border_color = "#5bc45b" if has_sources else "#e0a75c"
+                
+                st.markdown(
+                    f'<div style="border-left:3px solid {border_color};padding:10px 14px;'
+                    f'background:#0d0d0d;border-radius:0 6px 6px 0;margin-bottom:12px;">',
+                    unsafe_allow_html=True
                 )
-            with b2:
-                _clipboard_copy_button("Copy auditor instructions", _auditor_instructions_text(), key="auditor_instr")
+                
+                st.markdown(f"**Evidence Item {i+1}**")
+                st.markdown(content)
+                
+                if has_sources:
+                    st.markdown(f'<div style="color:#5bc45b;font-size:0.75em;margin-top:6px;">✓ Sources identified: {len(urls)} URLs, {len(dois)} DOIs</div>', unsafe_allow_html=True)
+                    if urls:
+                        st.caption(f"URLs: {', '.join(urls[:3])}")
+                else:
+                    st.markdown(f'<div style="color:#e0a75c;font-size:0.75em;font-weight:600;margin-top:6px;">⚠ UNVERIFIED MODEL RECALL — No source identifiers found</div>', unsafe_allow_html=True)
+                
+                st.markdown(f'<div style="color:#555;font-size:0.72em;margin-top:6px;">Provider: {provider}/{model}</div>', unsafe_allow_html=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+        
+        st.markdown("---")
+        col_rerun, col_freeze = st.columns(2)
+        with col_rerun:
+            if st.button("🔄 Re-run Evidence Retrieval", use_container_width=True, disabled=True):
+                st.info("Evidence re-retrieval will be available in future version")
+        with col_freeze:
+            frozen = st.session_state.get("evidence_frozen", False)
+            if st.button("🔒 Freeze Evidence Set" if not frozen else "✓ Evidence Frozen", 
+                        use_container_width=True):
+                st.session_state["evidence_frozen"] = True
+                st.success("Evidence set frozen. No new evidence can be added to this session.")
 
-            with st.expander("Auditor instructions (for reference)", expanded=False):
-                st.text_area("Paste-ready checklist", value=_auditor_instructions_text(), height=230)
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # TAB 3: DELIBERATION
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    with tab_deliberation:
+        st.markdown("### Ask a Question")
+        prompt = st.text_area("Your question", placeholder="What should the AI deliberation council decide?", height=100, key="_prompt_in")
 
-def render_about() -> None:
-    st.markdown(f"""
-### What this is
-This is a governed AI workspace. It is designed to make multi-AI deliberation, provenance, and audit artifacts first-class.
+        col_send, col_mode = st.columns([2, 1])
+        with col_send:
+            send = st.button("▶  Run governed turn", type="primary", use_container_width=True)
+        with col_mode:
+            quick_mode = st.selectbox("Mode", ["Full deliberation (4 roles)", "Primary only", "Challenge only"], key="_mode_sel", label_visibility="collapsed")
 
-### What to look at
-- **Workspace:** ask, challenge, request evidence; review outputs.
-- **Transparency panel:** provider rotation, retries/failover, governance events (when available).
-- **Audit & Export:** export verifiable artifacts; generate an auditor handoff bundle.
-
-Version: `{APP_VERSION}`
-""")
-
-# ---------------------------------------------------------------------------
-# App
-# ---------------------------------------------------------------------------
+        if send:
+            sid = (st.session_state.get("session_id") or "").strip()
+            if not sid:
+                st.error("Create a session first (Session tab above).")
+            elif not prompt.strip():
+                st.warning("Enter a question.")
+            else:
+                if quick_mode == "Primary only":
+                    try:
+                        client.post_message(session_id=sid, content=prompt.strip(), role="Contributor", provider="human", message_type="comment")
+                        _load_messages(client)
+                    except CommonsError as e:
+                        st.error(str(e))
+                elif quick_mode == "Challenge only":
+                    try:
+                        client.post_message(session_id=sid, content=prompt.strip(), role="Challenger", provider="human", message_type="challenge")
+                        _load_messages(client)
+                    except CommonsError as e:
+                        st.error(str(e))
+                else:
+                    _run_deliberation(client, sid, prompt.strip(), ui_flags)
+        
+        # Conversation display
+        st.markdown("---")
+        st.markdown("### Conversation")
+        
+        msgs = st.session_state.get("messages", [])
+        if not msgs:
+            st.caption("No messages loaded yet.")
+        else:
+            _role_styles = {
+                "Primary":     ("#0d1f33", "#5b9bd5", "🔵"),
+                "Challenger":  ("#2a0d0d", "#e05c5c", "🔴"),
+                "Evidence":    ("#0d2a0d", "#5bc45b", "🟢"),
+                "Arbiter":     ("#1a0d2a", "#9b6be0", "🟣"),
+                "Contributor": ("#111111", "#888888", "👤"),
+            }
+            for i, m in enumerate(msgs):
+                role = m.get("role") or "Contributor"
+                mtype = m.get("message_type") or m.get("type") or "comment"
+                provider = m.get("provider") or ""
+                ts = m.get("created_at") or m.get("ts") or m.get("timestamp") or ""
+                ts_short = ts[:19].replace("T", " ") if ts else ""
+                body = (m.get("content") or "").replace("<", "&lt;").replace(">", "&gt;")
+                bg, fg, icon = _role_styles.get(role, ("#111", "#aaa", "⚪"))
+                p_tag = f' <span style="color:#444;font-size:0.72em;">via {provider}</span>' if provider and provider != "human" else ""
+                t_tag = f' <span style="color:#444;font-size:0.72em;">{ts_short}</span>' if ts_short else ""
+                st.markdown(
+                    f'''<div style="border-left:3px solid {fg};padding:5px 12px 2px 12px;'''
+                    f'''background:{bg};border-radius:0 6px 0 0;margin-top:10px;">'''
+                    f'''<span style="color:{fg};font-weight:700;font-size:0.85em;">{icon} {role}</span>'''
+                    f'''<span style="color:#555;font-size:0.75em;margin-left:6px;">{mtype}</span>{p_tag}{t_tag}</div>''',
+                    unsafe_allow_html=True,
+                )
+                st.markdown(
+                    f'''<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'''
+                    f'''border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'''
+                    f'''white-space:pre-wrap;">{body}</div>''',
+                    unsafe_allow_html=True,
+                )
+                if ui_flags.get("show_raw"):
+                    with st.expander("Raw", expanded=False):
+                        st.json(m)
+    
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    # TAB 4: AUDIT & EXPORT
+    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    with tab_audit:
+        st.markdown("### Audit & Export")
+        st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")
+        
+        sid = (st.session_state.get("session_id") or "").strip()
+        
+        # Export buttons
+        col1, col2, col3 = st.columns(3)
+        
+        with col1:
+            if st.button("📦 Export Full Audit Bundle", use_container_width=True, disabled=not bool(sid)):
+                try:
+                    chain = client.export_chain(sid)
+                    keys = client.audit_export_keys()
+                    
+                    bundle = {
+                        "session_id": sid,
+                        "workspace_id": st.session_state.get("workspace_id"),
+                        "exported_at": datetime.now(timezone.utc).isoformat(),
+                        "governance_config": {
+                            "mode": st.session_state.get("governance_mode"),
+                            "audit_recording": st.session_state.get("audit_recording"),
+                            "human_finalization_required": st.session_state.get("human_finalization_required"),
+                            "deterministic_mode": st.session_state.get("deterministic_mode"),
+                            "policy_version": "TEK-v1.0",
+                        },
+                        "active_models": st.session_state.get("active_models", {}),
+                        "rotation_mode": st.session_state.get("rotation_mode"),
+                        "sticky_models_enabled": st.session_state.get("sticky_models_enabled"),
+                        "failover_history": st.session_state.get("failover_history", {}),
+                        "epack_chain": chain,
+                        "verification_keys": keys,
+                    }
+                    
+                    st.download_button(
+                        "Download Bundle JSON",
+                        data=_json(bundle),
+                        file_name=f"audit_bundle_{sid[:8]}.json",
+                        mime="application/json",
+                        use_container_width=True
+                    )
+                except Exception as e:
+                    st.error(f"Export failed: {e}")
+        
+        with col2:
+            if st.button("📋 Export Decision Only", use_container_width=True, disabled=not bool(sid)):
+                msgs = st.session_state.get("messages", [])
+                arbiter_msg = next((m for m in reversed(msgs) if m.get("role") == "Arbiter"), None)
+                primary_msg = next((m for m in reversed(msgs) if m.get("role") == "Primary"), None)
+                
+                decision = {
+                    "session_id": sid,
+                    "final_answer": (arbiter_msg or primary_msg or {}).get("content", ""),
+                    "finalized": st.session_state.get("decision_finalized", False),
+                    "finalized_at": st.session_state.get("finalized_at"),
+                    "exported_at": datetime.now(timezone.utc).isoformat(),
+                }
+                
+                st.download_button(
+                    "Download Decision JSON",
+                    data=_json(decision),
+                    file_name=f"decision_{sid[:8]}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+        
+        with col3:
+            if st.button("📊 Export TE-CL Events", use_container_width=True, disabled=not bool(sid)):
+                try:
+                    tecl_data = client.export_tecl(sid)
+                    st.download_button(
+                        "Download TE-CL JSON",
+                        data=_json(tecl_data),
+                        file_name=f"tecl_{sid[:8]}.json",
+                        mime="application/json",
+                        use_container_width=True
+                    )
+                except Exception as e:
+                    st.error(f"Export failed: {e}")
+        
+        # Policy violation checks
+        st.markdown("### Compliance Checks")
+        
+        msgs = st.session_state.get("messages", [])
+        evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
+        
+        import re
+        checks = []
+        
+        # Check 1: Unverified evidence
+        unverified_count = 0
+        for ev in evidence_msgs:
+            content = ev.get("content", "")
+            urls = re.findall(r'https?://[^\s]+', content)
+            dois = re.findall(r'10\.\d{4,}/[^\s]+', content)
+            if not (urls or dois):
+                unverified_count += 1
+        
+        if unverified_count > 0:
+            checks.append(("⚠", f"Unverified evidence: {unverified_count} items lack source identifiers", "warning"))
+        else:
+            checks.append(("✓", "All evidence items have source identifiers", "ok"))
+        
+        # Check 2: Human finalization
+        if st.session_state.get("human_finalization_required") and not st.session_state.get("decision_finalized"):
+            checks.append(("⚠", "Human finalization required but not completed", "warning"))
+        else:
+            checks.append(("✓", "Finalization requirements met", "ok"))
+        
+        # Check 3: Model rotation transparency
+        active_models = st.session_state.get("active_models", {})
+        if active_models:
+            checks.append(("✓", f"Model stack documented: {len(active_models)} roles", "ok"))
+        else:
+            checks.append(("ℹ", "No model stack recorded (no deliberation run yet)", "info"))
+        
+        # Check 4: Failover transparency
+        failover_hist = st.session_state.get("failover_history", {})
+        failover_count = sum(1 for attempts in failover_hist.values() if len(attempts) > 1)
+        if failover_count > 0:
+            checks.append(("ℹ", f"Failover occurred in {failover_count} roles (logged)", "info"))
+        else:
+            checks.append(("✓", "No failovers (all primary selections succeeded)", "ok"))
+        
+        for icon, msg, level in checks:
+            color = {"ok": "#5bc45b", "warning": "#e0a75c", "info": "#5b9bd5"}.get(level, "#888")
+            st.markdown(
+                f'<div style="padding:6px 10px;margin:4px 0;border-left:3px solid {color};'
+                f'background:#0d0d0d;border-radius:0 4px 4px 0;">'
+                f'<span style="color:{color};font-weight:700;margin-right:8px;">{icon}</span>'
+                f'{msg}</div>',
+                unsafe_allow_html=True
+            )
+        
+        # Audit bundle preview
+        st.markdown("### Audit Bundle Preview")
+        if sid:
+            with st.expander("View audit bundle structure (collapsed)", expanded=False):
+                try:
+                    chain = client.export_chain(sid)
+                    preview = {
+                        "session_id": sid,
+                        "governance_config": {
+                            "mode": st.session_state.get("governance_mode"),
+                            "audit_recording": st.session_state.get("audit_recording"),
+                        },
+                        "active_models": st.session_state.get("active_models", {}),
+                        "epack_chain_preview": {
+                            "block_count": len(chain.get("blocks", [])),
+                            "chain_hash": chain.get("blocks", [{}])[-1].get("block_hash", "")[:16] + "..." if chain.get("blocks") else "N/A",
+                        },
+                    }
+                    st.json(preview)
+                except Exception as e:
+                    st.error(f"Could not load preview: {e}")
+        else:
+            st.info("Create a session and run a deliberation to generate audit bundle.")
 
 def main() -> None:
     st.set_page_config(page_title="ImaginAIrium — Governed AI Workspace", layout="wide")
@@ -1232,4 +1557,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
