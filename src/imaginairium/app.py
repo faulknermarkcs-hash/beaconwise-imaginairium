@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-Enterprise UX goals:
+UX goals:
 - Make governance state obvious at all times (context bar).
 - Keep primary workflow simple (ask → governed turn → review).
 - Progressive disclosure for transparency (events/audit details when needed).
@@ -898,6 +898,7 @@ def render_session_controls(client: CommonsClient) -> None:
                     if isinstance(msgs, dict) else msgs
                 )
                 st.success("✓ Messages reloaded")
+                st.rerun()  # Reload page to populate all tabs
             except Exception as e:
                 st.error(f"Reload failed: {e}")
 
@@ -1089,6 +1090,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
         pass
     
     st.success("✓ Governed deliberation complete. All turns recorded in EPACK audit trail.")
+    st.rerun()  # Reload page to populate Evidence and Decision tabs
 
 
 def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
@@ -1685,7 +1687,6 @@ def main() -> None:
         st.query_params.update(new_params)
     _ensure_state_defaults()
 
-
     ui_flags = render_sidebar()
     render_logo_nameplate()
     render_context_bar()
@@ -1697,4 +1698,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
