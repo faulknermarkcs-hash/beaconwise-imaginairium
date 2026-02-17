@@ -1218,11 +1218,11 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # 4-TAB REGULATOR INTERFACE
     # ═══════════════════════════════════════════════════════════════════════
     
-    tab_decision, tab_evidence, tab_deliberation, tab_audit = st.tabs([
-        "📋 Decision",
-        "🔍 Evidence", 
+    tab_deliberation, tab_evidence, tab_decision, tab_audit = st.tabs([
         "💬 Deliberation",
-        "📦 Audit & Export"
+        "🔍 Evidence",
+        "📋 Decision",
+        "📋 Audit Logs"
     ])
     
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1771,16 +1771,8 @@ def main() -> None:
 
     client = _get_client()
 
-    tabs = st.tabs(["Workspace", "Audit & Export", "About"])
-    with tabs[0]:
-        render_session_controls(client)
-        render_workspace(client, ui_flags)
-
-    with tabs[1]:
-        render_audit_export(client)
-
-    with tabs[2]:
-        render_about()
+    render_session_controls(client)
+    render_workspace(client, ui_flags)
 
 if __name__ == "__main__":
     main()
