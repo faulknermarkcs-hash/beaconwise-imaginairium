@@ -632,6 +632,25 @@ def _generate_demo_bundle_zip(epack_id: str) -> Tuple[bytes, str]:
 # UI sections
 # ---------------------------------------------------------------------------
 
+
+def render_logo_nameplate() -> None:
+    """BeaconWise ImaginAIrium branded header."""
+    st.markdown(
+        '''<div style="text-align:center;padding:20px 0 10px 0;background:linear-gradient(180deg, #0a1929 0%, #0d1f33 100%);">
+        <div style="font-size:2.2em;font-weight:700;color:#e8dcc8;letter-spacing:0.02em;margin-bottom:4px;">
+            BeaconWise
+        </div>
+        <div style="font-size:1.4em;font-weight:400;letter-spacing:0.05em;margin-top:0;">
+            <span style="color:#f4b942;">Imagin</span><span style="color:#5bc4e8;">AIrium</span>
+        </div>
+        <div style="color:#666;font-size:0.75em;margin-top:8px;letter-spacing:0.1em;">
+            GOVERNED AI WORKSPACE
+        </div>
+        </div>''',
+        unsafe_allow_html=True
+    )
+    st.divider()
+
 def render_context_bar() -> None:
     """Always-visible status bar with copy buttons for session/workspace IDs."""
     session_id = st.session_state.get("session_id") or ""
@@ -830,182 +849,59 @@ def render_sidebar() -> Dict[str, Any]:
     }
 
 def render_session_controls(client: CommonsClient) -> None:
-    st.subheader("Session")
-    c1, c2, c3 = st.columns([1.4, 1.6, 1.0])
-    with c1:
-        st.text_input("Session ID", value=st.session_state.get("session_id",""), key="_sid_in", help="Existing session id, or create a new one.")
-    with c2:
-        st.text_input("Title (optional)", value=st.session_state.get("session_title",""), key="_title_in")
-    with c3:
-        create = st.button("Create session", type="primary", use_container_width=True)
-        load = st.button("Load messages", use_container_width=True)
+    """Streamlined session creation - auto-generates IDs."""
+    import time
+    
+    current_sid = st.session_state.get("session_id", "")
+    
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        if current_sid:
+            st.markdown(f'<div style="padding:10px;background:#0d2a0d;border-left:3px solid #5bc45b;border-radius:4px;">'
+                       f'<div style="font-size:0.75em;color:#5bc45b;margin-bottom:4px;">ACTIVE SESSION</div>'
+                       f'<code style="color:#e8f1ff;font-size:0.9em;">{current_sid}</code></div>', 
+                       unsafe_allow_html=True)
+        else:
+            st.info("No active session. Create one to begin deliberation.")
+    
+    with col2:
+        create = st.button("🆕 New Session", type="primary", use_container_width=True)
+        if current_sid:
+            load = st.button("🔄 Reload", use_container_width=True)
+        else:
+            load = False
 
     if create:
         try:
-            # Read live sidebar input first, fall back to stored value
             ws = (st.session_state.get("workspace_id") or "").strip()
-            # Keep stored value in sync
-            if ws:
-                st.session_state["workspace_id"] = ws
             if not ws:
                 st.error("Workspace ID required. Enter it in the sidebar Connection panel.")
             else:
-                resp = client.start_session(space_id=ws, title=st.session_state["_title_in"].strip())
+                # Auto-generate title with timestamp
+                title = f"Session {time.strftime('%Y-%m-%d %H:%M')}"
+                resp = client.start_session(space_id=ws, title=title)
                 sid = (resp.get("session_id") or resp.get("id") or "").strip()
                 if not sid:
                     st.error("Commons did not return a session_id.")
                 else:
                     st.session_state["session_id"] = sid
-                    st.session_state["session_title"] = st.session_state["_title_in"].strip()
-                    st.success(f"Session created: {sid}")
+                    st.session_state["session_title"] = title
+                    st.success(f"✓ Session created")
+                    st.rerun()
         except CommonsError as e:
             st.error(str(e))
 
     if load:
-        sid = st.session_state["_sid_in"].strip()
-        if sid:
-            st.session_state["session_id"] = sid
-        _load_messages(client)
-
-def _load_messages(client: CommonsClient) -> None:
-    sid = (st.session_state.get("session_id") or "").strip()
-    # Guided tester flow: one-click mini deliberation + auditor bundle (no typing required)
-    with st.expander("Run test session (guided) — one-click pilot flow", expanded=True):
-        st.caption("Creates a fresh session, posts a seeded prompt, waits for 4-role deliberation, then checkpoints + exports an auditor bundle.")
-        wsid = (st.session_state.get("workspace_id") or "").strip()
-        if wsid:
-            st.session_state["workspace_id"] = wsid
-        if not wsid:
-            st.warning("Enter a Workspace ID in the sidebar Connection panel first.")
-        seed_topic = st.text_input("Scenario (seed topic)", value="Evaluate a vendor AI feature request for policy compliance and risk.", key="_guided_topic")
-        max_wait = st.slider("Max wait for deliberation (seconds)", min_value=10, max_value=120, value=45, step=5, key="_guided_wait")
-        run_guided = st.button("Run guided test session now", type="primary", use_container_width=True, disabled=not bool(wsid))
-
-        if run_guided:
-            # Fresh session (Commons is source of truth for session_id)
-            seed = (st.session_state.get("deterministic_seed") or "demo").strip()
-            label = f"guided-{seed}-{int(time.time())}" if st.session_state.get("deterministic_mode") else f"guided-{int(time.time())}"
+        if current_sid:
             try:
-                # 1) Start session
-                with st.status("Starting session…", expanded=False) as status:
-                    sresp = client.start_session(space_id=wsid, title=f"Guided test: {label}")
-                    sid_created = None
-                    if isinstance(sresp, dict):
-                        sid_created = sresp.get("session_id") or sresp.get("id")
-                    if not sid_created:
-                        raise RuntimeError("Commons did not return session_id")
-                    st.session_state["session_id"] = sid_created
-                    sid = sid_created
-                    status.update(label="Session started ✓", state="complete")
-
-                # 2) Seed prompt
-                seed_prompt = (
-                    "You are operating under BeaconWise TEK governance. "
-                    "Run a 4-role mini deliberation (Primary/Challenger/Evidence/Arbiter). "
-                    "Topic: " + seed_topic + "\n\n"
-                    "Deliverables:\n"
-                    "1) Primary: proposal\n"
-                    "2) Challenger: critique\n"
-                    "3) Evidence: evidence summary (with citations if tools available)\n"
-                    "4) Arbiter: decision + uncertainty + next steps\n"
+                msgs = client.list_session_messages(session_id=current_sid)
+                st.session_state["messages"] = (
+                    (msgs.get("messages") or msgs.get("items") or msgs) 
+                    if isinstance(msgs, dict) else msgs
                 )
-                with st.status("Submitting seed prompt…", expanded=False) as status:
-                    client.post_message(
-                        session_id=sid,
-                        content=seed_prompt,
-                        role="Contributor",
-                        provider="human",
-                        message_type="proposal",
-                    )
-                    status.update(label="Seed prompt submitted ✓", state="complete")
-
-                # 3) Poll for deliberation outputs
-                wanted_roles = {"Primary", "Challenger", "Evidence", "Arbiter"}
-                found_roles = set()
-                start_t = time.time()
-                with st.status("Waiting for deliberation outputs…", expanded=True) as status:
-                    while time.time() - start_t < max_wait:
-                        msgs = client.list_session_messages(session_id=sid)
-                        found_roles = {m.get("role") for m in msgs if m.get("provider") and m.get("provider") != "human"} & wanted_roles
-                        status.write(f"Found roles: {', '.join(sorted(found_roles)) if found_roles else '—'}")
-                        if found_roles == wanted_roles:
-                            break
-                        time.sleep(2.0)
-                    if found_roles == wanted_roles:
-                        status.update(label="Deliberation complete ✓", state="complete")
-                    else:
-                        status.update(label="Deliberation partially complete (export still possible)", state="complete")
-
-                # Refresh UI messages
-                _load_messages(client)
-
-                # 4) Checkpoint/publish (best effort)
-                with st.status("Checkpointing…", expanded=False) as status:
-                    try:
-                        client.checkpoint_publish(session_id=sid)
-                        status.update(label="Checkpoint publish complete ✓", state="complete")
-                    except Exception as e:
-                        status.update(label=f"Checkpoint publish skipped/failed: {e}", state="complete")
-
-                # 5) Export chain + keys
-                with st.status("Exporting EPACK artifacts…", expanded=False) as status:
-                    chain = client.audit_export_chain(session_id=sid)
-                    keys = client.audit_export_keys()
-                    st.session_state["last_chain_export"] = chain
-                    st.session_state["last_keys_export"] = keys
-                    status.update(label="Export complete ✓", state="complete")
-
-                # 6) Build real auditor bundle (chain+keys + TE-CL files if available)
-                try:
-                    epack_id = (chain.get("metadata", {}) or {}).get("epack_id") or sid
-                    bundle_bytes = _try_download_full_bundle_via_commons(client, sid)
-                    if bundle_bytes:
-                        bundle_name = f"auditor_bundle_{epack_id}.zip"
-                    else:
-                        bundle_bytes, bundle_name = _make_real_auditor_bundle_zip(chain, keys, client=client, epack_id=epack_id)
-                    st.session_state["_guided_bundle_bytes"] = bundle_bytes
-                    st.session_state["_guided_bundle_name"] = bundle_name
-                    st.success("Auditor bundle prepared.")
-                except Exception as e:
-                    st.warning(f"Could not build real auditor bundle from TE-CL files: {e}")
-                    # Fall back to demo bundle generator so testers can still validate verifier UX
-                    try:
-                        bundle_bytes, bundle_name = _generate_demo_bundle_zip(epack_id=sid)
-                        st.session_state["_guided_bundle_bytes"] = bundle_bytes
-                        st.session_state["_guided_bundle_name"] = bundle_name
-                        st.info("Fell back to offline demo bundle (for verifier/UI testing).")
-                    except Exception as e2:
-                        st.error(f"Also failed to generate demo bundle: {e2}")
-
-            except CommonsError as e:
-                st.error(str(e))
+                st.success("✓ Messages reloaded")
             except Exception as e:
-                st.error(f"Guided flow failed: {e}")
-
-        gb = st.session_state.get("_guided_bundle_bytes")
-        gn = st.session_state.get("_guided_bundle_name", f"auditor_bundle_{sid or 'guided'}.zip")
-        if gb:
-            d1, d2 = st.columns([1, 1])
-            with d1:
-                st.download_button(
-                    "Download auditor bundle ZIP (guided run)",
-                    data=gb,
-                    file_name=gn,
-                    mime="application/zip",
-                    use_container_width=True,
-                )
-            with d2:
-                _clipboard_copy_button("Copy auditor instructions", _auditor_instructions_text(), key="auditor_instr_guided")
-
-    if not sid:
-        st.warning("No session_id set.")
-        return
-    try:
-        msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
-    except CommonsError as e:
-        st.error(str(e))
-
+                st.error(f"Reload failed: {e}")
 
 def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
     """Run full multi-AI governed deliberation with model routing + failover."""
@@ -1788,6 +1684,7 @@ def main() -> None:
     st.caption("Multi-AI deliberation with verifiable audit artifacts. (No sales pitch; just controls + evidence.)")
 
     ui_flags = render_sidebar()
+    render_logo_nameplate()
     render_context_bar()
 
     client = _get_client()
