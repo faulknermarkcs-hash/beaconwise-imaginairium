@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """
-UX goals:
+  UX goals:
 - Make governance state obvious at all times (context bar).
 - Keep primary workflow simple (ask → governed turn → review).
 - Progressive disclosure for transparency (events/audit details when needed).
@@ -1051,7 +1051,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 unsafe_allow_html=True
             )
             
-            # Display summary (first 250 chars) + expandable full text
+            # Display summary (first 250 chars) with expandable full text
             summary_text = response_text[:250] + "..." if len(response_text) > 250 else response_text
             st.markdown(
                 f'<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'
@@ -1323,7 +1323,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     with tab_deliberation:
         st.markdown("### Ask a Question")
-        prompt = st.text_area("Your question", placeholder="What should the AI deliberation council decide?", height=100, key="_prompt_in")
+        prompt = st.text_area("Your question", placeholder="What should the AI deliberation council decide?", height=200, key="_prompt_in", help="Enter your question or paste long case details")
 
         col_send, col_mode = st.columns([2, 1])
         with col_send:
@@ -1687,6 +1687,7 @@ def main() -> None:
         st.query_params.update(new_params)
     _ensure_state_defaults()
 
+    
     ui_flags = render_sidebar()
     render_logo_nameplate()
     render_context_bar()
@@ -1698,3 +1699,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
