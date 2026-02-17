@@ -932,10 +932,10 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     
     # System prompts for each role
     system_prompts = {
-        "Primary":    "You are a Primary contributor. Answer the question thoroughly and accurately. Be direct, substantive, and cite specific facts when possible.",
-        "Challenger": "You are a Challenger. Critically examine the Primary's answer. Identify weaknesses, gaps, alternative interpretations, or factual errors. Be specific and constructive.",
-        "Evidence":   "You are an Evidence contributor. Provide supporting data, citations, examples, or counter-examples relevant to the question and discussion. Be specific.",
-        "Arbiter":    "You are an Arbiter. Review the Primary answer, Challenger's critique, and Evidence. Synthesize a final governed verdict: what is the most defensible answer, what remains uncertain, and what was the deliberation quality?",
+        "Primary":    "You are a Primary contributor. Answer the question directly in 2-3 concise paragraphs. Be substantive but brief. Cite specific facts.",
+        "Challenger": "You are a Challenger. In 2-3 sentences, identify the key weakness or gap in the Primary's answer. Be specific and constructive.",
+        "Evidence":   "You are an Evidence contributor. Provide 2-3 key supporting citations or data points. Include URLs or DOIs if available. Be concise.",
+        "Arbiter":    "You are an Arbiter. In 2-3 paragraphs: (1) Final answer, (2) Key uncertainties, (3) Quality assessment. Be concise and decisive.",
     }
     
     # Post human question first
@@ -954,10 +954,11 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
 
     st.markdown("---")
     
-    # Progress tracker
-    progress_container = st.container()
-    with progress_container:
-        cols = st.columns(4)
+    # Progress tracker (collapsible)
+    with st.expander("🔄 Deliberation Progress", expanded=False):
+        progress_container = st.container()
+        with progress_container:
+            cols = st.columns(4)
         role_names = ["Primary", "Challenger", "Evidence", "Arbiter"]
         role_icons = {"Primary": "🔵", "Challenger": "🔴", "Evidence": "🟢", "Arbiter": "🟣"}
         for i, rname in enumerate(role_names):
@@ -1049,13 +1050,19 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 unsafe_allow_html=True
             )
             
-            # Display response
+            # Display summary (first 250 chars) + expandable full text
+            summary_text = response_text[:250] + "..." if len(response_text) > 250 else response_text
             st.markdown(
                 f'<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'
                 f'border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'
-                f'white-space:pre-wrap;">{response_text.replace("<","&lt;").replace(">","&gt;")}</div>',
+                f'white-space:pre-wrap;">{summary_text.replace("<","&lt;").replace(">","&gt;")}</div>',
                 unsafe_allow_html=True
             )
+            
+            # Show full response in expander if truncated
+            if len(response_text) > 250:
+                with st.expander("📄 Show full response"):
+                    st.markdown(response_text)
 
             # Post to Commons for governance audit
             try:
@@ -1678,8 +1685,6 @@ def main() -> None:
         st.query_params.update(new_params)
     _ensure_state_defaults()
 
-    st.title("ImaginAIrium — Governed AI Workspace")
-    st.caption("Multi-AI deliberation with verifiable audit artifacts. (No sales pitch; just controls + evidence.)")
 
     ui_flags = render_sidebar()
     render_logo_nameplate()
