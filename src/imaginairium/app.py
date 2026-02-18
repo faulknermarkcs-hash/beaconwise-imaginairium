@@ -1385,12 +1385,23 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     f'''<span style="color:#555;font-size:0.75em;margin-left:6px;">{mtype}</span>{p_tag}{t_tag}</div>''',
                     unsafe_allow_html=True,
                 )
+                # Show summary (first 250 chars) with expandable full text
+                content = m.get("content") or ""
+                summary_body = (content[:250] + "...") if len(content) > 250 else content
+                summary_body = summary_body.replace("<", "&lt;").replace(">", "&gt;")
+                
                 st.markdown(
                     f'''<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'''
                     f'''border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'''
-                    f'''white-space:pre-wrap;">{body}</div>''',
+                    f'''white-space:pre-wrap;">{summary_body}</div>''',
                     unsafe_allow_html=True,
                 )
+                
+                # Show full response in expander if truncated
+                if len(content) > 250:
+                    with st.expander("📄 Show full response"):
+                        st.markdown(content)
+                
                 if ui_flags.get("show_raw"):
                     with st.expander("Raw", expanded=False):
                         st.json(m)
@@ -1687,7 +1698,7 @@ def main() -> None:
         st.query_params.update(new_params)
     _ensure_state_defaults()
 
-    
+  
     ui_flags = render_sidebar()
     render_logo_nameplate()
     render_context_bar()
