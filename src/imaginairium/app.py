@@ -2395,13 +2395,17 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
 
             with st.spinner(f"{role_name} deliberating…"):
                 try:
-                    response_text, chosen_model, tried = _call_with_governed_inference(
+                    response_text, chosen_model, tried, epack_meta = _call_with_governed_inference(
                         client, route, system_prompts[role_name], convo_context,
                         sid, sticky_models, st.session_state["routing_state"]
                     )
                     active_models_this_turn[role_name] = chosen_model.display_name()
                     failover_history[role_name] = tried
                     role_responses[role_name] = response_text
+                    # Store per-role EPACK metadata for audit export + diversity alert
+                    st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
+                    if epack_meta.get("diversity_flag"):
+                        st.session_state["diversity_warning"] = True
                 except RuntimeError as e:
                     st.error(f"{role_name} failed: {e}")
                     return
@@ -2926,6 +2930,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                             "active_models": st.session_state.get("active_models", {}),
                             "rotation_mode": st.session_state.get("rotation_mode"),
                             "failover_history": st.session_state.get("failover_history", {}),
+                                "epack_meta":      st.session_state.get("epack_meta", {}),
                             "epack_chain": chain,
                             "verification_keys": keys,
                         }
@@ -3102,4 +3107,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
