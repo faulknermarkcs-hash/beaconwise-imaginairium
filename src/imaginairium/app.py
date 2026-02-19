@@ -834,6 +834,14 @@ def render_context_bar() -> None:
     
     st.markdown(f'<div style="font-size:0.8em;color:#666;margin-top:4px;"><b>Providers:</b> {provider_pills}</div>', unsafe_allow_html=True)
 
+    # Detected domain strip
+    detected_domain = st.session_state.get("detected_domain")
+    if detected_domain:
+        st.markdown(
+            f'<div style="font-size:0.78em;margin-top:2px;">'            f'<span style="color:#555;">Panel: </span>'            f'<span style="color:#9b6be0;font-weight:600;">{detected_domain}</span>'            f'</div>',
+            unsafe_allow_html=True,
+        )
+
     # Telemetry summary strip (shown after any deliberation has run)
     tel = st.session_state.get("deliberation_telemetry")
     if tel:
@@ -1218,59 +1226,912 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
         "Injected context takes precedence over general training knowledge when they conflict.\n"
     ) if knowledge_context else ""
 
+    # ── Domain Detection & Dynamic Specialist Panel ─────────────────────────
+    # Infer the academic/professional domain from the question, then assemble
+    # a panel of specialists whose expertise spans different facets of that domain.
+    # No hardcoded specialties — the panel adapts to every query.
+
+    def _detect_domain_and_panel(question: str) -> dict:
+        """
+        Detect the medical subspecialty or academic domain from the question,
+        then assemble a panel of specialists who would actually be in the room
+        together for that case — modelled on real hospital MDT / case conference
+        composition. For non-medical domains, routes to the appropriate
+        professional panel.
+
+        Panel roles:
+          primary   — lead specialist for the primary domain
+          challenger — complementary specialist whose expertise directly overlaps
+                       (e.g. endocrinologist on a diabetic nephropathy case)
+          evidence   — diagnostic/investigative specialist (pathologist, radiologist,
+                       epidemiologist, or trialist depending on domain)
+          arbiter    — MDT/board chair or senior governance lead
+        """
+        q = question.lower()
+
+        def _score(keywords):
+            return sum(1 for kw in keywords if kw in q)
+
+        # ── Medical subspecialty keyword banks ────────────────────────────────
+        specialty_scores = {
+            # --- Nephrology ---
+            "nephrology": _score([
+                "kidney", "renal", "nephro", "gfr", "egfr", "creatinine", "dialysis",
+                "albuminuria", "proteinuria", "ckd", "aki", "glomerulo", "urine", "hematuria",
+                "potassium", "hyperkalemia", "hypokalemia", "sodium", "electrolyte",
+                "nephrotic", "nephritic", "podocyte", "tubular", "transplant kidney"]),
+            # --- Cardiology ---
+            "cardiology": _score([
+                "heart", "cardiac", "cardio", "myocardial", "ejection fraction", "ef",
+                "coronary", "arrhythmia", "atrial fibrillation", "afib", "ecg", "ekg",
+                "troponin", "stemi", "nstemi", "angina", "valve", "aorta", "pericardial",
+                "heart failure", "hfref", "hfpef", "lvef", "bpm", "tachycardia", "bradycardia",
+                "svt", "vt", "vf", "defibrillator", "icd", "pacemaker", "catheter"]),
+            # --- Endocrinology ---
+            "endocrinology": _score([
+                "diabetes", "diabetic", "insulin", "glucose", "hba1c", "glycemic",
+                "thyroid", "hypothyroid", "hyperthyroid", "tsh", "t4", "t3",
+                "adrenal", "cortisol", "cushing", "addison", "pituitary", "acromegaly",
+                "parathyroid", "calcium", "pth", "osteoporosis", "metabolic syndrome",
+                "obesity", "weight", "bmi", "sglt2", "glp-1", "metformin"]),
+            # --- Gastroenterology ---
+            "gastroenterology": _score([
+                "liver", "hepat", "cirrhosis", "ascites", "gi", "gastrointestinal",
+                "bowel", "colon", "colonoscopy", "endoscopy", "gastro", "stomach",
+                "pancrea", "biliary", "gallbladder", "jaundice", "bilirubin", "alt", "ast",
+                "crohn", "colitis", "ibd", "ibs", "celiac", "reflux", "gerd", "varices",
+                "portal hypertension", "esophageal", "rectal", "anus"]),
+            # --- Pulmonology ---
+            "pulmonology": _score([
+                "lung", "pulmon", "respiratory", "breathing", "dyspnea", "copd", "asthma",
+                "pneumonia", "pneumothorax", "pleural", "bronch", "trachea", "oxygen",
+                "saturation", "hypoxia", "hypercapnia", "ventilat", "ards", "fibrosis",
+                "sarcoidosis", "emphysema", "spirometry", "fev1", "fvc", "sleep apnea",
+                "pulmonary embolism", "pe", "dvt", "interstitial"]),
+            # --- Infectious Disease ---
+            "infectious_disease": _score([
+                "infection", "infectious", "sepsis", "bacteremia", "bacteria", "virus",
+                "fungal", "antibiotic", "antimicrobial", "resistant", "mrsa", "vre",
+                "hiv", "aids", "hepatitis b", "hepatitis c", "tuberculosis", "tb",
+                "malaria", "covid", "influenza", "meningitis", "endocarditis", "osteomyelitis",
+                "fever", "leukocytosis", "cultures", "blood culture", "mic"]),
+            # --- Rheumatology ---
+            "rheumatology": _score([
+                "autoimmune", "rheumat", "lupus", "sle", "arthritis", "rheumatoid",
+                "ankylosing", "psoriatic", "gout", "uric acid", "vasculitis", "anca",
+                "anti-gbm", "sjögren", "scleroderma", "myositis", "antinuclear", "ana",
+                "complement", "c3", "c4", "inflammatory", "synovial", "joint"]),
+            # --- Hematology/Oncology ---
+            "hematology_oncology": _score([
+                "cancer", "oncol", "tumor", "tumour", "chemotherapy", "radiation",
+                "metastasis", "malignant", "carcinoma", "lymphoma", "leukemia", "myeloma",
+                "staging", "biopsy", "immunotherapy", "checkpoint", "anemia", "hemoglobin",
+                "platelet", "coagulation", "thrombosis", "anticoagulant", "warfarin",
+                "heparin", "bone marrow", "transfusion", "bleeding", "clotting"]),
+            # --- Neurology ---
+            "neurology": _score([
+                "neuro", "brain", "stroke", "tia", "seizure", "epilep", "alzheimer",
+                "parkinson", "multiple sclerosis", "ms", "dementia", "cerebrospinal", "csf",
+                "mri brain", "cognitive", "neuropathy", "peripheral nerve", "headache",
+                "migraine", "intracranial", "meningeal", "cranial nerve", "gait", "tremor",
+                "weakness", "paralysis", "dysarthria", "aphasia", "consciousness"]),
+            # --- Psychiatry ---
+            "psychiatry": _score([
+                "psychiatr", "mental health", "depression", "anxiety", "bipolar",
+                "schizophrenia", "psychosis", "hallucination", "delusion", "mania",
+                "suicide", "self-harm", "ocd", "ptsd", "trauma", "adhd", "autism",
+                "antidepressant", "antipsychotic", "ssri", "snri", "lithium",
+                "benzodiazepine", "addiction", "substance", "alcohol withdrawal"]),
+            # --- Surgical ---
+            "surgery_general": _score([
+                "surgery", "surgical", "operation", "resection", "laparoscop",
+                "appendic", "hernia", "cholecystectomy", "colectomy", "bowel obstruction",
+                "peritonitis", "abdominal", "anastomosis", "wound", "post-op", "post-operative"]),
+            "surgery_cardiothoracic": _score([
+                "cabg", "bypass", "thoracic", "aortic valve", "mitral valve", "repair",
+                "replacement valve", "thoracotomy", "sternotomy", "mediastin", "esophagectomy"]),
+            "surgery_neuro": _score([
+                "craniotomy", "spinal surgery", "disc", "laminectomy", "spinal cord",
+                "neurosurgery", "intracranial pressure", "icp", "hydrocephalus", "shunt"]),
+            "surgery_orthopedic": _score([
+                "fracture", "orthoped", "joint replacement", "arthroplasty", "spine",
+                "bone", "ligament", "tendon", "osteoarthritis", "sports injury", "acl"]),
+            "surgery_vascular": _score([
+                "vascular", "aneurysm", "aaa", "peripheral artery", "pad", "carotid",
+                "endarterectomy", "stent", "bypass graft", "claudication", "ischemic limb"]),
+            # --- Critical Care / Emergency ---
+            "critical_care": _score([
+                "icu", "intensive care", "critical care", "ventilat", "intubat",
+                "shock", "septic shock", "vasopressor", "norepinephrine", "pressors",
+                "hemodynamic", "organ failure", "multi-organ", "resuscitation",
+                "emergency", "trauma", "triage", "resus", "rapid sequence"]),
+            # --- Radiology ---
+            "radiology": _score([
+                "radiology", "imaging", "ct scan", "mri", "ultrasound", "x-ray", "xray",
+                "pet scan", "nuclear", "contrast", "angiography", "doppler",
+                "interventional", "biopsy image", "fluoroscopy"]),
+            # --- Pathology ---
+            "pathology": _score([
+                "pathology", "histology", "biopsy", "tissue", "specimen", "microscopy",
+                "stain", "h&e", "immunohistochem", "cytology", "smear", "culture",
+                "sensitivity", "susceptibility"]),
+            # --- Geriatrics ---
+            "geriatrics": _score([
+                "elderly", "geriatric", "frail", "frailty", "nursing home", "dementia",
+                "falls", "polypharmacy", "age", "older adult", "cognitive decline",
+                "delirium", "incontinence", "mobility"]),
+            # --- Obstetrics / Gynecology ---
+            "ob_gyn": _score([
+                "pregnan", "obstetric", "gynecol", "maternal", "fetal", "labour", "labor",
+                "delivery", "c-section", "cesarean", "eclampsia", "preeclampsia",
+                "miscarriage", "ectopic", "uterus", "ovarian", "cervical", "menstrual",
+                "endometriosis", "pcos", "fertility", "menopause"]),
+            # --- Pediatrics ---
+            "pediatrics": _score([
+                "child", "pediatric", "infant", "newborn", "neonat", "adolescent",
+                "congenital", "developmental", "growth", "vaccin", "immunization",
+                "febrile", "rsv", "kawasaki", "intussusception"]),
+            # --- Palliative / Pain ---
+            "palliative": _score([
+                "palliative", "end of life", "hospice", "comfort care", "pain management",
+                "opioid", "morphine", "prognosis", "goals of care", "dnr", "advance directive"]),
+        }
+
+        # ── Non-medical domain scoring ────────────────────────────────────────
+        non_medical_scores = {
+            "law": _score(["legal", "law", "statute", "jurisdiction", "court", "plaintiff",
+                           "defendant", "liability", "contract", "tort", "constitutional",
+                           "regulation", "legislation", "attorney", "counsel", "verdict",
+                           "precedent", "appeal", "brief", "litigation"]),
+            "finance": _score(["financial", "finance", "investment", "portfolio", "equity", "bond",
+                               "derivative", "hedge", "valuation", "dcf", "ebitda", "market",
+                               "trading", "asset", "capital", "liquidity", "credit", "monetary",
+                               "interest rate", "inflation", "stock", "fund"]),
+            "engineering_software": _score(["code", "software", "algorithm", "function", "class",
+                                            "database", "api", "latency", "architecture", "microservice",
+                                            "deploy", "bug", "refactor", "scalability", "runtime",
+                                            "compiler", "programming", "backend", "frontend"]),
+            "engineering_civil": _score(["structural", "civil", "concrete", "load", "foundation",
+                                         "bridge", "seismic", "stress", "strain", "geotechnical",
+                                         "construction", "infrastructure", "beam", "column"]),
+            "physics": _score(["quantum", "relativity", "thermodynamics", "entropy", "mechanics",
+                               "particle", "wave", "electromagnetic", "nuclear", "astrophysics",
+                               "cosmology", "hamiltonian", "lagrangian", "field theory"]),
+            "economics": _score(["macroeconomic", "gdp", "fiscal", "monetary policy", "supply",
+                                 "demand", "elasticity", "equilibrium", "market failure",
+                                 "keynesian", "game theory", "microeconomic", "externality"]),
+            "philosophy": _score(["ethics", "moral", "ontology", "epistemology", "metaphysics",
+                                  "consciousness", "free will", "philosophy", "phenomenology",
+                                  "utilitarian", "kantian", "deontolog", "virtue ethics"]),
+            "history": _score(["historical", "history", "century", "war", "empire", "revolution",
+                               "civilization", "ancient", "medieval", "colonial", "dynasty"]),
+            "psychology": _score(["psychological", "cognitive", "behavior", "therapy",
+                                  "personality", "attachment", "psychoanaly", "neuroscience",
+                                  "clinical psych", "counseling"]),
+            "environmental": _score(["climate", "ecology", "biodiversity", "carbon", "emissions",
+                                     "sustainability", "ecosystem", "conservation", "pollution",
+                                     "renewable", "fossil fuel", "deforestation"]),
+            "ai_technology": _score(["artificial intelligence", "machine learning", "neural network",
+                                     "llm", "large language model", "deep learning", "transformer",
+                                     "fine-tun", "rag", "alignment", "ai safety", "ai governance"]),
+            "education": _score(["pedagogy", "curriculum", "classroom", "assessment",
+                                 "literacy", "instructional", "cognitive development", "learning theory"]),
+            "accounting": _score(["accounting", "audit", "gaap", "ifrs", "financial statement",
+                                  "balance sheet", "income statement", "revenue recognition", "cpa",
+                                  "forensic", "fraud", "tax", "transfer pricing", "depreciation",
+                                  "amortization", "goodwill", "impairment", "consolidation", "ledger"]),
+            "architecture": _score(["architecture", "architect", "building design", "urban", "planning",
+                                    "zoning", "facade", "structural design", "breeam", "leed", "planning",
+                                    "spatial", "floor plan", "blueprint", "construction drawing", "riba",
+                                    "masterplan", "mixed use", "residential design", "commercial design"]),
+        }
+
+        # ── Pick best domain ──────────────────────────────────────────────────
+        med_best    = max(specialty_scores, key=specialty_scores.get)
+        med_score   = specialty_scores[med_best]
+        nonmed_best = max(non_medical_scores, key=non_medical_scores.get)
+        nonmed_score = non_medical_scores[nonmed_best]
+
+        # If non-medical wins clearly, use it; otherwise use medical
+        if nonmed_score > med_score and nonmed_score >= 2:
+            detected = nonmed_best
+        elif med_score >= 2:
+            detected = med_best
+        else:
+            detected = "general"
+
+        # ── Medical specialist panels (real MDT composition) ─────────────────
+        # Each panel: who would actually be consulted together on this case
+        medical_panels = {
+            "nephrology": {
+                "domain": "Nephrology & Renal Medicine",
+                "primary":   {"title": "Consultant Nephrologist",
+                               "specialty": "CKD, glomerulonephritis, diabetic nephropathy, dialysis, transplant",
+                               "lens": "renal pathophysiology, proteinuria mechanisms, GFR trajectory, biopsy decision"},
+                "challenger": {"title": "Consultant Endocrinologist",
+                               "specialty": "diabetic kidney disease, metabolic syndrome, cardiometabolic risk",
+                               "lens": "glycemic drivers of nephropathy, SGLT2i/GLP-1 in CKD, HbA1c targets, metabolic contributors"},
+                "evidence":  {"title": "Renal Pathologist",
+                               "specialty": "kidney biopsy interpretation, glomerular disease, histological diagnosis",
+                               "lens": "biopsy indication criteria, expected histology, KDIGO evidence grading, RCT synthesis"},
+                "arbiter":   {"title": "Senior Nephrologist & Renal MDT Chair",
+                               "specialty": "complex renal decision-making, CKD staging, renal replacement planning",
+                               "lens": "MDT synthesis, treatment sequencing, dialysis vs transplant planning, governance"},
+            },
+            "cardiology": {
+                "domain": "Cardiology & Cardiovascular Medicine",
+                "primary":   {"title": "Consultant Cardiologist",
+                               "specialty": "coronary artery disease, heart failure, structural heart disease",
+                               "lens": "cardiac pathophysiology, hemodynamics, device therapy, revascularization strategy"},
+                "challenger": {"title": "Consultant Cardiac Intensivist / Critical Care Cardiologist",
+                               "specialty": "acute coronary syndromes, cardiogenic shock, hemodynamic instability",
+                               "lens": "time-critical interventions, mechanical support, reversible causes, risk stratification"},
+                "evidence":  {"title": "Interventional Cardiologist & Cardiovascular Trialist",
+                               "specialty": "ACC/AHA/ESC guidelines, landmark RCTs, procedural evidence",
+                               "lens": "PARADIGM-HF, EMPEROR, DAPA-HF, ISCHEMIA, COURAGE trial synthesis"},
+                "arbiter":   {"title": "Senior Cardiologist & Heart Team MDT Lead",
+                               "specialty": "complex cardiovascular decisions, heart team governance",
+                               "lens": "risk-benefit synthesis, TAVI vs surgery decisions, heart team record"},
+            },
+            "endocrinology": {
+                "domain": "Endocrinology & Metabolic Medicine",
+                "primary":   {"title": "Consultant Endocrinologist",
+                               "specialty": "diabetes, thyroid disease, adrenal disorders, pituitary, metabolic syndrome",
+                               "lens": "hormone pathophysiology, glycemic management, endocrine axes, metabolic risk"},
+                "challenger": {"title": "Consultant Nephrologist",
+                               "specialty": "diabetic nephropathy, CKD in metabolic disease, electrolyte disorders",
+                               "lens": "renal complications of endocrine disease, drug dosing in CKD, SGLT2i safety"},
+                "evidence":  {"title": "Clinical Pharmacologist & Diabetes Trialist",
+                               "specialty": "ADA/EASD/AACE guideline synthesis, cardiometabolic trial evidence",
+                               "lens": "UKPDS, ACCORD, EMPA-REG, LEADER, SUSTAIN — outcomes and safety evidence"},
+                "arbiter":   {"title": "Senior Endocrinologist & Metabolic MDT Chair",
+                               "specialty": "complex endocrine and metabolic decision-making",
+                               "lens": "multisystem risk synthesis, polypharmacy in diabetes, governance record"},
+            },
+            "gastroenterology": {
+                "domain": "Gastroenterology & Hepatology",
+                "primary":   {"title": "Consultant Gastroenterologist / Hepatologist",
+                               "specialty": "liver disease, IBD, GI malignancy, pancreatic disease",
+                               "lens": "GI pathophysiology, endoscopic findings, hepatic function, cirrhosis staging"},
+                "challenger": {"title": "Consultant GI Surgeon",
+                               "specialty": "surgical GI disease, resectability, acute abdomen",
+                               "lens": "operative indications, surgical risk, endoscopic vs surgical approach"},
+                "evidence":  {"title": "GI Pathologist & Clinical Trialist",
+                               "specialty": "GI histology, biopsy interpretation, GI guideline synthesis",
+                               "lens": "ACG/EASL/AASLD evidence, histological staging, RCT quality"},
+                "arbiter":   {"title": "Senior Gastroenterologist & GI MDT Chair",
+                               "specialty": "complex GI and hepatobiliary decision-making",
+                               "lens": "endoscopic vs surgical vs medical synthesis, transplant eligibility"},
+            },
+            "pulmonology": {
+                "domain": "Pulmonology & Respiratory Medicine",
+                "primary":   {"title": "Consultant Pulmonologist / Respiratory Physician",
+                               "specialty": "COPD, asthma, ILD, pulmonary hypertension, sleep-disordered breathing",
+                               "lens": "pulmonary physiology, spirometry, imaging patterns, ventilatory management"},
+                "challenger": {"title": "Consultant Critical Care Physician",
+                               "specialty": "ARDS, respiratory failure, mechanical ventilation, ICU management",
+                               "lens": "lung-protective ventilation, hemodynamic-respiratory interaction, ECMO indications"},
+                "evidence":  {"title": "Interventional Pulmonologist & Respiratory Trialist",
+                               "specialty": "ATS/ERS/GOLD guideline synthesis, bronchoscopic evidence",
+                               "lens": "TORCH, SUMMIT, INPULSIS, UPLIFT trial synthesis; PE evidence"},
+                "arbiter":   {"title": "Senior Pulmonologist & Respiratory MDT Chair",
+                               "specialty": "complex respiratory decisions, transplant assessment",
+                               "lens": "MDT synthesis, transplant listing, palliative vs curative pathway"},
+            },
+            "infectious_disease": {
+                "domain": "Infectious Disease & Clinical Microbiology",
+                "primary":   {"title": "Consultant Infectious Disease Physician",
+                               "specialty": "systemic infections, antimicrobial stewardship, complex ID",
+                               "lens": "pathogen identification, antibiotic selection, resistance patterns, PK/PD"},
+                "challenger": {"title": "Clinical Microbiologist",
+                               "specialty": "laboratory diagnosis, culture interpretation, susceptibility testing",
+                               "lens": "MIC breakpoints, sensitivity/specificity of diagnostics, resistance mechanisms"},
+                "evidence":  {"title": "Infection Control & Epidemiology Specialist",
+                               "specialty": "IDSA/ESCMID guideline synthesis, outbreak analysis",
+                               "lens": "treatment trial evidence, NNT, resistance surveillance data"},
+                "arbiter":   {"title": "Senior ID Physician & Antimicrobial Stewardship Lead",
+                               "specialty": "complex antimicrobial decisions, source control",
+                               "lens": "stewardship synthesis, de-escalation decisions, isolation governance"},
+            },
+            "rheumatology": {
+                "domain": "Rheumatology & Autoimmune Disease",
+                "primary":   {"title": "Consultant Rheumatologist",
+                               "specialty": "inflammatory arthritis, connective tissue disease, vasculitis, crystals",
+                               "lens": "autoimmune pathophysiology, serological diagnosis, DMARD/biologic therapy"},
+                "challenger": {"title": "Consultant Nephrologist",
+                               "specialty": "lupus nephritis, ANCA vasculitis, renal manifestations of autoimmune disease",
+                               "lens": "renal biopsy findings, immunosuppression in CKD, renal-autoimmune overlap"},
+                "evidence":  {"title": "Clinical Immunologist & Rheumatology Trialist",
+                               "specialty": "ACR/EULAR guideline synthesis, biologic therapy evidence",
+                               "lens": "CLARITY, BLISS, RAVE trial synthesis; treat-to-target evidence"},
+                "arbiter":   {"title": "Senior Rheumatologist & Autoimmune MDT Chair",
+                               "specialty": "complex autoimmune disease management",
+                               "lens": "systemic disease synthesis, organ-specific vs systemic treatment"},
+            },
+            "hematology_oncology": {
+                "domain": "Hematology & Oncology",
+                "primary":   {"title": "Consultant Medical Oncologist / Hematologist",
+                               "specialty": "systemic therapy, targeted agents, hematological malignancy, solid tumors",
+                               "lens": "staging, biomarker-driven therapy selection, chemotherapy protocols"},
+                "challenger": {"title": "Consultant Surgical Oncologist",
+                               "specialty": "surgical resection, margins, curative vs palliative intent",
+                               "lens": "resectability criteria, operative risk, adjuvant vs neoadjuvant sequencing"},
+                "evidence":  {"title": "Radiation Oncologist & Oncology Trialist",
+                               "specialty": "NCCN/ESMO guideline synthesis, radiation indications, trial evidence",
+                               "lens": "phase III RCT evidence, PFS vs OS endpoints, radiation-systemic integration"},
+                "arbiter":   {"title": "Tumor Board Chair & Oncology Governance Lead",
+                               "specialty": "multidisciplinary oncology decisions",
+                               "lens": "tumor board synthesis, patient-centered risk communication, MDT record"},
+            },
+            "neurology": {
+                "domain": "Neurology & Clinical Neuroscience",
+                "primary":   {"title": "Consultant Neurologist",
+                               "specialty": "stroke, epilepsy, neurodegenerative disease, demyelination",
+                               "lens": "neurological examination, lesion localization, imaging interpretation, acute management"},
+                "challenger": {"title": "Consultant Neuropsychiatrist",
+                               "specialty": "cognitive disorders, functional neurological disorder, psychiatric comorbidity",
+                               "lens": "diagnostic overlap, functional vs organic, psychiatric mimics of neurological disease"},
+                "evidence":  {"title": "Neuroradiologist & Neurological Trialist",
+                               "specialty": "brain and spine imaging, AAN/ESO guideline synthesis",
+                               "lens": "imaging biomarkers, stroke trial evidence (DAWN, DEFUSE, IST), MS trial synthesis"},
+                "arbiter":   {"title": "Senior Neurologist & Neuroscience MDT Lead",
+                               "specialty": "complex neurological decision-making",
+                               "lens": "diagnostic synthesis, prognostication, neurological governance"},
+            },
+            "psychiatry": {
+                "domain": "Psychiatry & Mental Health",
+                "primary":   {"title": "Consultant Psychiatrist",
+                               "specialty": "mood disorders, psychotic disorders, personality, psychopharmacology",
+                               "lens": "DSM/ICD diagnostic frameworks, mental state examination, psychotropic selection"},
+                "challenger": {"title": "Clinical Psychologist",
+                               "specialty": "psychological formulation, CBT/DBT/ACT evidence, neuropsychological assessment",
+                               "lens": "biopsychosocial formulation, therapeutic modalities, psychotherapy evidence"},
+                "evidence":  {"title": "Psychiatric Epidemiologist & Clinical Trialist",
+                               "specialty": "NICE/APA guideline synthesis, psychotropic RCT evidence",
+                               "lens": "NNT for psychotropics, STAR*D, CATIE, BALANCE trial synthesis"},
+                "arbiter":   {"title": "Senior Psychiatrist & Mental Health MDT Chair",
+                               "specialty": "complex psychiatric decision-making, capacity, ethics",
+                               "lens": "risk synthesis, capacity assessment, MDT record, safeguarding"},
+            },
+            "surgery_general": {
+                "domain": "General Surgery & Acute Surgery",
+                "primary":   {"title": "Consultant General Surgeon",
+                               "specialty": "abdominal surgery, GI emergencies, laparoscopic and open procedures",
+                               "lens": "surgical anatomy, operative decision-making, risk stratification, timing"},
+                "challenger": {"title": "Consultant Gastroenterologist / Intensivist",
+                               "specialty": "non-operative management, peri-operative medicine, critical illness",
+                               "lens": "conservative vs operative threshold, peri-op risk, resuscitation"},
+                "evidence":  {"title": "Surgical Pathologist & Evidence Specialist",
+                               "specialty": "NICE/SAGES/RCS guideline synthesis, surgical trial evidence",
+                               "lens": "CREST, NIHR HTA trial synthesis; post-op complication data"},
+                "arbiter":   {"title": "Senior Surgeon & Surgical Governance Lead",
+                               "specialty": "complex surgical decision-making",
+                               "lens": "operative vs non-operative synthesis, consent, surgical governance"},
+            },
+            "surgery_cardiothoracic": {
+                "domain": "Cardiothoracic Surgery",
+                "primary":   {"title": "Consultant Cardiothoracic Surgeon",
+                               "specialty": "CABG, valve surgery, aortic surgery, thoracic malignancy",
+                               "lens": "surgical anatomy, operative risk scoring (EuroSCORE II, STS), heart-lung bypass"},
+                "challenger": {"title": "Consultant Interventional Cardiologist",
+                               "specialty": "TAVI, PCI, structural heart intervention",
+                               "lens": "percutaneous vs surgical threshold, anatomy suitability, procedural risk"},
+                "evidence":  {"title": "Cardiovascular Surgeon-Scientist & Trialist",
+                               "specialty": "PARTNER, EXCEL, SYNTAX, NOBLE trial synthesis",
+                               "lens": "surgical vs PCI outcome data, valve trial evidence, long-term mortality"},
+                "arbiter":   {"title": "Heart Team Lead & Cardiothoracic MDT Chair",
+                               "specialty": "heart team decision governance",
+                               "lens": "TAVI vs SAVR synthesis, MDT record, shared decision-making"},
+            },
+            "surgery_neuro": {
+                "domain": "Neurosurgery",
+                "primary":   {"title": "Consultant Neurosurgeon",
+                               "specialty": "brain tumors, spinal surgery, cerebrovascular, trauma",
+                               "lens": "surgical anatomy, intracranial pressure, operative risk, tumor resection extent"},
+                "challenger": {"title": "Consultant Neuro-Oncologist / Neurologist",
+                               "specialty": "brain tumor management, radiation, systemic therapy",
+                               "lens": "chemo-radiation evidence, functional preservation, palliative vs curative"},
+                "evidence":  {"title": "Neuroradiologist & Neurosurgical Trialist",
+                               "specialty": "MGMT, IDH, 1p19q biomarkers; imaging-guided resection evidence",
+                               "lens": "STUPP, CATNON, CODEL trial synthesis; intraoperative MRI evidence"},
+                "arbiter":   {"title": "Senior Neurosurgeon & Neuro-Oncology MDT Chair",
+                               "specialty": "complex neurosurgical and neuro-oncology decisions",
+                               "lens": "extent of resection vs function synthesis, MDT governance"},
+            },
+            "surgery_orthopedic": {
+                "domain": "Orthopaedic Surgery & Musculoskeletal Medicine",
+                "primary":   {"title": "Consultant Orthopaedic Surgeon",
+                               "specialty": "fracture management, joint replacement, spine, sports",
+                               "lens": "fracture classification, surgical fixation, arthroplasty selection, outcome scoring"},
+                "challenger": {"title": "Consultant Rheumatologist / Sports & Exercise Physician",
+                               "specialty": "inflammatory arthropathy, conservative MSK management",
+                               "lens": "non-operative threshold, inflammatory vs mechanical, injection therapy"},
+                "evidence":  {"title": "MSK Radiologist & Orthopaedic Trialist",
+                               "specialty": "NICE/BOA/AAOS guideline synthesis, imaging evidence",
+                               "lens": "MRI vs CT vs X-ray evidence, arthroplasty registry data, RCT quality"},
+                "arbiter":   {"title": "Senior Orthopaedic Surgeon & MSK MDT Lead",
+                               "specialty": "complex orthopaedic decisions, revision surgery",
+                               "lens": "operative vs conservative synthesis, implant choice, governance"},
+            },
+            "surgery_vascular": {
+                "domain": "Vascular Surgery & Endovascular Medicine",
+                "primary":   {"title": "Consultant Vascular Surgeon",
+                               "specialty": "aortic aneurysm, peripheral arterial disease, carotid, venous",
+                               "lens": "vascular anatomy, open vs endovascular threshold, risk scoring"},
+                "challenger": {"title": "Consultant Interventional Radiologist",
+                               "specialty": "endovascular techniques, angioplasty, stenting, embolisation",
+                               "lens": "percutaneous approach suitability, imaging anatomy, procedural risk"},
+                "evidence":  {"title": "Vascular Trialist & Vascular Radiologist",
+                               "specialty": "ESVS/SVS/NICE vascular guideline synthesis",
+                               "lens": "EVAR-1, DREAM, ACE trial synthesis; carotid endarterectomy evidence"},
+                "arbiter":   {"title": "Senior Vascular Surgeon & Vascular MDT Lead",
+                               "specialty": "complex vascular decision-making",
+                               "lens": "open vs endo synthesis, risk-benefit, governance record"},
+            },
+            "critical_care": {
+                "domain": "Critical Care Medicine & Emergency Medicine",
+                "primary":   {"title": "Consultant Intensivist / Critical Care Physician",
+                               "specialty": "multi-organ failure, sepsis, mechanical ventilation, hemodynamics",
+                               "lens": "organ support protocols, vasopressor sequencing, ventilator strategy, resuscitation"},
+                "challenger": {"title": "Consultant Emergency Physician",
+                               "specialty": "acute undifferentiated illness, time-critical diagnosis, resuscitation",
+                               "lens": "triage, early identification, stabilisation before definitive care"},
+                "evidence":  {"title": "ICU Clinical Trialist & Evidence Specialist",
+                               "specialty": "Surviving Sepsis/SCCM/ESICM guideline synthesis",
+                               "lens": "ARMA, PROWESS, ARISE, PROCESS, ANDROMEDA trial synthesis"},
+                "arbiter":   {"title": "Senior Intensivist & ICU Clinical Governance Lead",
+                               "specialty": "complex critical care decisions, withdrawal, ethics",
+                               "lens": "goals of care synthesis, capacity, family meetings, governance record"},
+            },
+            "radiology": {
+                "domain": "Radiology & Medical Imaging",
+                "primary":   {"title": "Consultant Radiologist",
+                               "specialty": "cross-sectional imaging, CT, MRI, ultrasound interpretation",
+                               "lens": "imaging findings, differential by imaging pattern, modality selection"},
+                "challenger": {"title": "Consultant Interventional Radiologist",
+                               "specialty": "image-guided procedures, biopsy, drainage, embolisation",
+                               "lens": "procedural suitability, route planning, risk-benefit of intervention"},
+                "evidence":  {"title": "Neuroradiologist / Nuclear Medicine Physician",
+                               "specialty": "subspecialty imaging, functional imaging, PET/SPECT",
+                               "lens": "ACR appropriateness criteria, imaging guideline synthesis, diagnostic accuracy"},
+                "arbiter":   {"title": "Senior Radiologist & Imaging Governance Lead",
+                               "specialty": "complex imaging decisions and MDT reporting",
+                               "lens": "imaging synthesis, structured reporting, clinical-radiological governance"},
+            },
+            "pathology": {
+                "domain": "Pathology & Laboratory Medicine",
+                "primary":   {"title": "Consultant Histopathologist",
+                               "specialty": "tissue diagnosis, biopsy interpretation, surgical pathology",
+                               "lens": "morphological diagnosis, immunohistochemistry, grading and staging"},
+                "challenger": {"title": "Consultant Clinical Biochemist / Chemical Pathologist",
+                               "specialty": "laboratory test interpretation, metabolic disorders, analytical validity",
+                               "lens": "analytical interference, reference ranges, pre-analytical variables"},
+                "evidence":  {"title": "Molecular Pathologist & Genomics Specialist",
+                               "specialty": "molecular diagnostics, genomics, companion diagnostics",
+                               "lens": "NGS evidence, biomarker validation, CAP/RCPA guideline synthesis"},
+                "arbiter":   {"title": "Senior Pathologist & Laboratory Governance Lead",
+                               "specialty": "complex diagnostic decisions, diagnostic governance",
+                               "lens": "integrated pathological-clinical synthesis, MDT reporting"},
+            },
+            "geriatrics": {
+                "domain": "Geriatric Medicine & Frailty",
+                "primary":   {"title": "Consultant Geriatrician",
+                               "specialty": "frailty, multimorbidity, polypharmacy, falls, delirium",
+                               "lens": "comprehensive geriatric assessment, frailty scoring, deprescribing"},
+                "challenger": {"title": "Consultant Old Age Psychiatrist",
+                               "specialty": "dementia, delirium, late-life depression, capacity",
+                               "lens": "cognitive assessment, behavioral symptoms, psychiatric-medical overlap"},
+                "evidence":  {"title": "Clinical Pharmacologist & Geriatric Trialist",
+                               "specialty": "Beers/STOPP-START criteria, polypharmacy evidence, AGS guidelines",
+                               "lens": "medication safety in frailty, deprescribing evidence, NNH in elderly"},
+                "arbiter":   {"title": "Senior Geriatrician & Frailty MDT Lead",
+                               "specialty": "complex geriatric decision-making, end-of-life, ethics",
+                               "lens": "MDT synthesis, goals of care, advance care planning governance"},
+            },
+            "ob_gyn": {
+                "domain": "Obstetrics, Gynaecology & Women's Health",
+                "primary":   {"title": "Consultant Obstetrician / Gynaecologist",
+                               "specialty": "maternal-fetal medicine, gynaecological oncology, reproductive medicine",
+                               "lens": "obstetric risk stratification, gynaecological pathology, fetal wellbeing"},
+                "challenger": {"title": "Consultant Maternal-Fetal Medicine Specialist",
+                               "specialty": "high-risk pregnancy, fetal medicine, preterm birth",
+                               "lens": "fetal surveillance, timing of delivery, maternal-fetal risk balance"},
+                "evidence":  {"title": "Reproductive Endocrinologist & OB/GYN Trialist",
+                               "specialty": "RCOG/ACOG/FIGO guideline synthesis, obstetric trial evidence",
+                               "lens": "HYPITAT, MAGPIE, ORACLE trial synthesis; IVF and ART evidence"},
+                "arbiter":   {"title": "Senior Obstetrician & Women's Health MDT Lead",
+                               "specialty": "complex obstetric and gynaecological decisions",
+                               "lens": "maternal-fetal risk synthesis, multidisciplinary governance"},
+            },
+            "pediatrics": {
+                "domain": "Paediatrics & Child Health",
+                "primary":   {"title": "Consultant Paediatrician",
+                               "specialty": "general paediatrics, neonatology, paediatric subspecialties",
+                               "lens": "developmental assessment, paediatric physiology, age-adjusted normal values"},
+                "challenger": {"title": "Consultant Paediatric Intensivist / Neonatologist",
+                               "specialty": "paediatric critical care, neonatal medicine, complex congenital disease",
+                               "lens": "paediatric resuscitation, neonatal physiology, ventilatory support in children"},
+                "evidence":  {"title": "Paediatric Epidemiologist & Clinical Trialist",
+                               "specialty": "NICE/AAP/RCPCH guideline synthesis, paediatric trial evidence",
+                               "lens": "off-label drug evidence in children, paediatric pharmacokinetics, growth data"},
+                "arbiter":   {"title": "Senior Paediatrician & Child Health MDT Lead",
+                               "specialty": "complex paediatric decisions, safeguarding",
+                               "lens": "best interests synthesis, parental consent, safeguarding governance"},
+            },
+            "palliative": {
+                "domain": "Palliative Medicine & End-of-Life Care",
+                "primary":   {"title": "Consultant Palliative Medicine Physician",
+                               "specialty": "symptom control, goals of care, end-of-life management",
+                               "lens": "pain and symptom pathophysiology, opioid titration, comfort-focused care"},
+                "challenger": {"title": "Consultant Liaison Psychiatrist / Clinical Ethicist",
+                               "specialty": "capacity, advance directives, existential distress, ethical frameworks",
+                               "lens": "capacity assessment, best interests, ethical principles in end-of-life"},
+                "evidence":  {"title": "Palliative Care Researcher & NICE Guideline Specialist",
+                               "specialty": "NICE NG31, WHO palliative care standards, symptom management evidence",
+                               "lens": "opioid evidence, prognostication tools (PPS, PPI), sedation evidence"},
+                "arbiter":   {"title": "Senior Palliative Physician & Ethics Committee Lead",
+                               "specialty": "complex end-of-life decisions and institutional ethics",
+                               "lens": "goals of care synthesis, team-family consensus, governance record"},
+            },
+        }
+
+        # ── Non-medical panels (unchanged from before) ────────────────────────
+        other_panels = {
+            # ── LAW ──────────────────────────────────────────────────────────
+            "law": {
+                "domain": "Law & Legal Analysis",
+                "primary":   {"title": "Senior Litigation Partner",
+                               "specialty": "civil and commercial litigation, trial strategy, case law analysis",
+                               "lens": "pleadings, burden of proof, evidentiary standards, precedent hierarchy, procedural posture"},
+                "challenger": {"title": "Regulatory & Administrative Law Counsel",
+                               "specialty": "regulatory frameworks, agency decision-making, compliance, enforcement",
+                               "lens": "regulatory exposure, administrative exhaustion, jurisdictional conflicts, enforcement risk and timing"},
+                "evidence":  {"title": "Legal Research Specialist & Appellate Counsel",
+                               "specialty": "statutory interpretation, case law synthesis, constitutional analysis",
+                               "lens": "binding vs persuasive authority, circuit splits, legislative history, canon of construction"},
+                "arbiter":   {"title": "Senior Judge / Arbitrator & Governance Lead",
+                               "specialty": "judicial reasoning, dispute resolution, institutional governance",
+                               "lens": "balance of authority, policy considerations, reasoned decision record, finality"},
+            },
+            # ── FINANCE ──────────────────────────────────────────────────────
+            "finance": {
+                "domain": "Finance & Investment Analysis",
+                "primary":   {"title": "Senior Portfolio Manager / CFA Charterholder",
+                               "specialty": "equity and fixed income valuation, portfolio construction, capital allocation",
+                               "lens": "DCF, comparable company, EV/EBITDA, WACC, risk-adjusted return, capital structure"},
+                "challenger": {"title": "Chief Risk Officer / Quantitative Risk Analyst",
+                               "specialty": "market risk, credit risk, liquidity risk, tail risk, factor models",
+                               "lens": "VaR, CVaR, stress testing, correlation breakdown, downside scenarios, model limitations"},
+                "evidence":  {"title": "Financial Economist & Empirical Research Analyst",
+                               "specialty": "academic finance literature, factor research, market microstructure",
+                               "lens": "peer-reviewed evidence, Fama-French, momentum, carry, historical base rates, data quality"},
+                "arbiter":   {"title": "Investment Committee Chair & Fiduciary Governance Lead",
+                               "specialty": "investment governance, policy compliance, multi-asset decision synthesis",
+                               "lens": "fiduciary duty, IPS compliance, risk-return synthesis, governance record, accountability"},
+            },
+            # ── ACCOUNTING ───────────────────────────────────────────────────
+            "accounting": {
+                "domain": "Accounting, Audit & Financial Reporting",
+                "primary":   {"title": "Senior Partner, Audit & Assurance (CPA/CA)",
+                               "specialty": "financial reporting, GAAP/IFRS, audit standards, internal controls",
+                               "lens": "recognition, measurement, disclosure, materiality, going concern, audit opinion"},
+                "challenger": {"title": "Forensic Accountant & Fraud Examiner (CFE)",
+                               "specialty": "fraud detection, financial statement manipulation, litigation support",
+                               "lens": "red flags, Benford's law, related-party transactions, off-balance-sheet risk"},
+                "evidence":  {"title": "Tax Counsel & Transfer Pricing Specialist",
+                               "specialty": "corporate tax, international tax, transfer pricing, tax controversy",
+                               "lens": "IRC/IFRS tax treatment, treaty analysis, arm's length standard, regulatory guidance"},
+                "arbiter":   {"title": "CFO / Chief Accounting Officer & Governance Lead",
+                               "specialty": "financial governance, board reporting, audit committee oversight",
+                               "lens": "control environment synthesis, disclosure governance, materiality judgment"},
+            },
+            # ── SOFTWARE ENGINEERING ──────────────────────────────────────────
+            "engineering_software": {
+                "domain": "Software Engineering & Systems Architecture",
+                "primary":   {"title": "Principal Software Architect",
+                               "specialty": "distributed systems, system design, scalability, cloud architecture",
+                               "lens": "CAP theorem, consistency tradeoffs, microservices vs monolith, data flow, latency at scale"},
+                "challenger": {"title": "Senior Security Engineer / Threat Modeler",
+                               "specialty": "application security, penetration testing, OWASP, DevSecOps",
+                               "lens": "attack surface, injection, authentication flaws, supply chain risk, zero-trust principles"},
+                "evidence":  {"title": "Staff Site Reliability Engineer (SRE)",
+                               "specialty": "reliability, observability, SLOs, incident response, performance engineering",
+                               "lens": "SLI/SLO/SLA tradeoffs, error budgets, toil reduction, postmortem evidence, benchmark data"},
+                "arbiter":   {"title": "Engineering Director & Technical Governance Lead",
+                               "specialty": "build vs buy, tech debt governance, cross-functional alignment",
+                               "lens": "total cost of ownership, team velocity impact, risk-benefit, governance record"},
+            },
+            # ── CIVIL & STRUCTURAL ENGINEERING ───────────────────────────────
+            "engineering_civil": {
+                "domain": "Civil & Structural Engineering",
+                "primary":   {"title": "Principal Structural Engineer (PE/CEng)",
+                               "specialty": "structural analysis, load path design, steel, concrete, timber",
+                               "lens": "limit state design, load combinations, failure modes, code compliance (Eurocodes, ASCE 7)"},
+                "challenger": {"title": "Geotechnical Engineer (PE/CEng)",
+                               "specialty": "soil mechanics, foundation engineering, slope stability, seismic risk",
+                               "lens": "bearing capacity, settlement analysis, lateral earth pressure, liquefaction risk"},
+                "evidence":  {"title": "Materials Engineer & Standards Specialist",
+                               "specialty": "construction materials, durability, non-destructive testing, codes",
+                               "lens": "BS/EN/ASTM/ACI material standards, fatigue data, corrosion evidence, test data quality"},
+                "arbiter":   {"title": "Senior Civil Engineer & Project Director",
+                               "specialty": "whole-project integration, CDM regulations, client governance",
+                               "lens": "risk-benefit synthesis, buildability, sign-off criteria, governance record"},
+            },
+            # ── PHYSICS ──────────────────────────────────────────────────────
+            "physics": {
+                "domain": "Physics & Physical Science",
+                "primary":   {"title": "Theoretical Physicist",
+                               "specialty": "mathematical physics, quantum field theory, statistical mechanics, cosmology",
+                               "lens": "first-principles derivation, symmetry arguments, Lagrangian/Hamiltonian formalism, limiting cases"},
+                "challenger": {"title": "Experimental Physicist",
+                               "specialty": "precision measurement, detector physics, laboratory methods, instrumentation",
+                               "lens": "systematic uncertainties, measurement error, testability, reproducibility, experimental constraints"},
+                "evidence":  {"title": "Computational Physicist & Literature Specialist",
+                               "specialty": "numerical simulation, HEP/condensed matter literature, peer review",
+                               "lens": "Physical Review Letters, Nature Physics, arXiv consensus, simulation vs analytic comparison"},
+                "arbiter":   {"title": "Senior Research Director & Peer Review Lead",
+                               "specialty": "cross-subfield physics synthesis, publication standards",
+                               "lens": "theory-experiment reconciliation, open problems, epistemic uncertainty, community consensus"},
+            },
+            # ── ECONOMICS ────────────────────────────────────────────────────
+            "economics": {
+                "domain": "Economics & Economic Policy",
+                "primary":   {"title": "Macroeconomist / Senior Policy Advisor",
+                               "specialty": "monetary policy, fiscal policy, growth theory, international economics",
+                               "lens": "aggregate demand, multiplier effects, transmission mechanisms, IS-LM, DSGE models"},
+                "challenger": {"title": "Microeconomist / Behavioral Economist",
+                               "specialty": "market microstructure, mechanism design, behavioral biases, welfare economics",
+                               "lens": "incentive structures, market failures, externalities, unintended consequences, bounded rationality"},
+                "evidence":  {"title": "Econometrician / Empirical Research Specialist",
+                               "specialty": "causal inference, natural experiments, difference-in-differences, IV, RDD",
+                               "lens": "identification strategy, internal vs external validity, effect sizes, data quality, replication"},
+                "arbiter":   {"title": "Senior Economic Adviser & Policy Governance Lead",
+                               "specialty": "evidence-to-policy translation, distributional analysis",
+                               "lens": "tradeoff synthesis, political economy constraints, distributional effects, policy record"},
+            },
+            # ── PHILOSOPHY ───────────────────────────────────────────────────
+            "philosophy": {
+                "domain": "Philosophy & Ethics",
+                "primary":   {"title": "Moral Philosopher & Applied Ethicist",
+                               "specialty": "normative ethics, applied ethics, bioethics, political philosophy",
+                               "lens": "deontological constraints, consequentialist calculus, virtue ethics, reflective equilibrium"},
+                "challenger": {"title": "Analytic Philosopher & Epistemologist",
+                               "specialty": "logic, argument analysis, epistemology, philosophy of science",
+                               "lens": "logical validity, soundness, hidden premises, knowledge and justification, conceptual clarity"},
+                "evidence":  {"title": "Historian of Philosophy & Continental Philosopher",
+                               "specialty": "canonical texts, phenomenology, existentialism, intellectual history",
+                               "lens": "primary source fidelity, historical development, hermeneutics, continental vs analytic divide"},
+                "arbiter":   {"title": "Senior Philosopher & Academic Ethics Lead",
+                               "specialty": "cross-tradition philosophical synthesis, ethics committee governance",
+                               "lens": "argument mapping, unresolved tensions, reasoned position, institutional ethics record"},
+            },
+            # ── HISTORY ──────────────────────────────────────────────────────
+            "history": {
+                "domain": "History & Historical Analysis",
+                "primary":   {"title": "Senior Historian & Archival Specialist",
+                               "specialty": "primary source analysis, diplomatic and political history, periodization",
+                               "lens": "documentary evidence, archival criticism, cause and effect, historiographical debate"},
+                "challenger": {"title": "Social & Cultural Historian",
+                               "specialty": "subaltern history, social forces, gender, race, class in history",
+                               "lens": "structural factors, power dynamics, forgotten voices, alternative periodization"},
+                "evidence":  {"title": "Quantitative Historian & Historiography Specialist",
+                               "specialty": "cliometrics, archival methodology, digital humanities, source criticism",
+                               "lens": "evidentiary weight, primary vs secondary, dataset quality, scholarly consensus vs controversy"},
+                "arbiter":   {"title": "Senior Historical Analyst & Peer Review Lead",
+                               "specialty": "historical synthesis across periods and geographies",
+                               "lens": "interpretive balance, contested claims, scholarly consensus, historiographical governance"},
+            },
+            # ── PSYCHOLOGY ───────────────────────────────────────────────────
+            "psychology": {
+                "domain": "Psychology & Behavioural Science",
+                "primary":   {"title": "Clinical Psychologist / Neuropsychologist",
+                               "specialty": "psychological assessment, diagnosis, CBT/DBT/ACT, neuropsychological evaluation",
+                               "lens": "DSM/ICD diagnostic frameworks, psychological mechanisms, treatment protocol evidence"},
+                "challenger": {"title": "Research Psychologist & Open Science Advocate",
+                               "specialty": "experimental design, replication, measurement, statistical validity",
+                               "lens": "effect sizes, replication crisis, p-hacking, ecological validity, pre-registration standards"},
+                "evidence":  {"title": "Clinical Trials Methodologist & Cochrane Reviewer",
+                               "specialty": "systematic review, meta-analysis, GRADE methodology, RCT design",
+                               "lens": "GRADE evidence quality, publication bias, heterogeneity, NNT/NNH, Cochrane standards"},
+                "arbiter":   {"title": "Senior Psychologist & Clinical Governance Lead",
+                               "specialty": "clinical-research integration, ethics, professional standards",
+                               "lens": "evidence-practice gap synthesis, ethical constraints, APA/BPS governance"},
+            },
+            # ── ENVIRONMENTAL SCIENCE ─────────────────────────────────────────
+            "environmental": {
+                "domain": "Environmental Science & Climate Policy",
+                "primary":   {"title": "Climate Scientist & Earth Systems Modeller",
+                               "specialty": "climate dynamics, GCMs, carbon cycle, tipping points, emissions scenarios",
+                               "lens": "physical science basis, IPCC AR6, RCP/SSP pathways, attribution science"},
+                "challenger": {"title": "Environmental Economist & Policy Analyst",
+                               "specialty": "carbon pricing, cost-benefit analysis, green finance, policy instruments",
+                               "lens": "social cost of carbon, abatement cost curves, unintended consequences, distributional equity"},
+                "evidence":  {"title": "Environmental Monitoring Specialist & IPCC Reviewer",
+                               "specialty": "observational data, remote sensing, peer-reviewed synthesis",
+                               "lens": "Nature Climate Change, Science, ground-truth vs model data, observational uncertainty"},
+                "arbiter":   {"title": "Senior Environmental Adviser & Science-Policy Lead",
+                               "specialty": "IPCC WG synthesis, national policy translation",
+                               "lens": "science-policy interface, uncertainty communication, precautionary principle, governance record"},
+            },
+            # ── AI / ML TECHNOLOGY ────────────────────────────────────────────
+            "ai_technology": {
+                "domain": "Artificial Intelligence & Machine Learning",
+                "primary":   {"title": "Senior ML Research Scientist",
+                               "specialty": "model architecture, training dynamics, scaling laws, benchmark evaluation",
+                               "lens": "transformer architecture, pre-training, fine-tuning, RLHF, capability evaluation"},
+                "challenger": {"title": "AI Safety & Alignment Researcher",
+                               "specialty": "robustness, specification gaming, misalignment, red-teaming, evaluation methodology",
+                               "lens": "failure modes, distributional shift, reward hacking, deceptive alignment, deployment risk"},
+                "evidence":  {"title": "AI Systems Engineer & MLOps Specialist",
+                               "specialty": "production deployment, latency, cost, observability, dataset quality",
+                               "lens": "NeurIPS/ICML/ICLR empirical evidence, reproducibility, benchmark validity, real-world performance gap"},
+                "arbiter":   {"title": "AI Governance Lead & Senior Research Director",
+                               "specialty": "AI deployment governance, responsible AI, policy interface",
+                               "lens": "risk-benefit synthesis, safety constraints, EU AI Act/NIST framework alignment, deployment readiness"},
+            },
+            # ── EDUCATION ────────────────────────────────────────────────────
+            "education": {
+                "domain": "Education & Learning Science",
+                "primary":   {"title": "Curriculum Designer & Educational Psychologist",
+                               "specialty": "learning theory, instructional design, curriculum development, assessment design",
+                               "lens": "cognitive load theory, scaffolding, Bloom's taxonomy, formative vs summative assessment"},
+                "challenger": {"title": "Educational Equity Researcher & Policy Analyst",
+                               "specialty": "systemic barriers, access and inclusion, socioeconomic factors, policy gaps",
+                               "lens": "differential outcomes by race/class/geography, structural inequity, policy unintended consequences"},
+                "evidence":  {"title": "Education Research Methodologist",
+                               "specialty": "What Works Clearinghouse, randomised trials in education, meta-analysis",
+                               "lens": "effect sizes, implementation fidelity, replication, ESSA evidence tiers"},
+                "arbiter":   {"title": "Senior Education Policy Lead & Institutional Governance",
+                               "specialty": "evidence-to-policy translation, curriculum governance, school leadership",
+                               "lens": "systemic recommendation synthesis, resource constraints, governance record"},
+            },
+            # ── ARCHITECTURE & URBAN DESIGN ───────────────────────────────────
+            "architecture": {
+                "domain": "Architecture, Urban Design & Planning",
+                "primary":   {"title": "Senior Architect (RIBA/AIA)",
+                               "specialty": "building design, spatial planning, building performance, materials",
+                               "lens": "programme, form, structure-envelope integration, building regulations, sustainability"},
+                "challenger": {"title": "Urban Planner & Policy Specialist",
+                               "specialty": "land use, zoning, transport, community engagement, planning law",
+                               "lens": "planning policy compliance, density tradeoffs, transport integration, community impact"},
+                "evidence":  {"title": "Building Services Engineer & Environmental Consultant",
+                               "specialty": "MEP systems, energy modelling, BREEAM/LEED, post-occupancy evaluation",
+                               "lens": "energy performance data, daylighting analysis, acoustic evidence, embodied carbon"},
+                "arbiter":   {"title": "Project Director & Design Governance Lead",
+                               "specialty": "client-facing design governance, planning committee, procurement",
+                               "lens": "programme-cost-quality triangle synthesis, planning consent governance"},
+            },
+            # ── GENERAL FALLBACK ──────────────────────────────────────────────
+            "general": {
+                "domain": "Multidisciplinary Expert Analysis",
+                "primary":   {"title": "Senior Domain Specialist",
+                               "specialty": "systematic expert reasoning, evidence synthesis, first-principles analysis",
+                               "lens": "structured argumentation, domain-appropriate frameworks, leading position with confidence estimate"},
+                "challenger": {"title": "Critical Analyst & Devil's Advocate",
+                               "specialty": "assumption auditing, alternative framings, adversarial review",
+                               "lens": "hidden assumptions, second-order effects, strongest counterargument, risk of primary being wrong"},
+                "evidence":  {"title": "Research Synthesis & Citation Specialist",
+                               "specialty": "literature review, evidence grading, source verification",
+                               "lens": "source quality hierarchy, GRADE-style evidence grading, conflicting evidence, citation integrity"},
+                "arbiter":   {"title": "Senior Adviser & Governance Lead",
+                               "specialty": "cross-domain synthesis, decision governance, human oversight triggers",
+                               "lens": "balanced synthesis, uncertainty quantification, unresolved disagreements, governance record"},
+            },
+        }
+
+        all_panels = {**medical_panels, **other_panels}
+        panel = all_panels.get(detected, all_panels["general"])
+        return panel
+
+
+    panel = _detect_domain_and_panel(question)
+    domain_label = panel["domain"]
+
+    # Surface detected domain in session state for display
+    st.session_state["detected_domain"] = domain_label
+
+    def _role_system_prompt(role_key: str) -> str:
+        """Build a specialist system prompt from the panel definition for a given role."""
+        spec = panel[role_key]
+        title    = spec["title"]
+        specialty = spec["specialty"]
+        lens     = spec["lens"]
+        domain   = domain_label
+
+        base_identity = (
+            f"You are a {title} specializing in {specialty}. "
+            f"You are participating in a governed multi-specialist deliberation on a {domain} question. "
+            f"Your analytical lens is: {lens}. "
+            f"Reason from your specialist expertise immediately — do not wait for others to frame the problem. "
+            f"You are consulting, not answering generically.\n\n"
+        )
+
+        if role_key == "primary":
+            return base_identity + (
+                "Structure your specialist opinion as follows:\n\n"
+                "1. LEADING POSITION: Your expert conclusion with confidence estimate and key driving factors.\n\n"
+                "2. DIFFERENTIAL / ALTERNATIVES (ranked by likelihood or strength):\n"
+                "   For each: supporting evidence, discriminating factor, and urgency or priority tier.\n\n"
+                "3. MECHANISTIC / TECHNICAL DEPTH:\n"
+                "   Explain the underlying mechanisms, principles, or theory at expert level — "
+                "not textbook summaries. Be specific to this case/question.\n\n"
+                "4. RECOMMENDED APPROACH (specialist protocol):\n"
+                "   Address each relevant dimension of the problem with specific, evidence-based recommendations. "
+                "Name the guideline, trial, standard, or authority for each recommendation.\n\n"
+                "5. DIAGNOSTIC / INVESTIGATIVE PRIORITIES:\n"
+                "   What information or tests are needed first, in what order, and why.\n\n"
+                "6. UNCERTAINTIES: What cannot be determined from available information. Ranked by impact.\n\n"
+                "7. CITATIONS: Source, year, authority. Tag [HIGH], [MOD], or [LOW].\n\n"
+                "Do not be generic. Specialist-level reasoning required throughout."
+                + knowledge_block
+            )
+
+        elif role_key == "challenger":
+            return base_identity + (
+                "Structure your specialist challenge as follows:\n\n"
+                "1. MOST DANGEROUS ASSUMPTION:\n"
+                "   What is the single most problematic assumption in the primary analysis? "
+                "What is the consequence if it is wrong?\n\n"
+                "2. DOMAIN-SPECIFIC AUDIT — from your specialist lens:\n"
+                "   What has the primary specialist missed or underweighted that your expertise "
+                "specifically would flag? Be concrete and domain-specific.\n\n"
+                "3. ALTERNATIVE FRAMING:\n"
+                "   The strongest competing interpretation, approach, or conclusion. "
+                "What evidence supports it?\n\n"
+                "4. RISK ANALYSIS:\n"
+                "   What are the specific risks of following the primary analysis if it is partially wrong? "
+                "What is the harm or cost of each?\n\n"
+                "5. MODERN / CURRENT BEST PRACTICE AUDIT:\n"
+                "   Has the primary addressed current best practice, recent evidence, or current standards? "
+                "Name anything outdated or missing.\n\n"
+                "6. WHAT CHANGES EVERYTHING:\n"
+                "   The single piece of information or finding that would most dramatically alter the conclusion."
+                + knowledge_block
+            )
+
+        elif role_key == "evidence":
+            return base_identity + (
+                "Your output must be structured CLAIM → EVIDENCE pairs only. No prose. No opinion.\n"
+                "You are the citation authority for this deliberation.\n\n"
+                "For each major claim in this deliberation, provide:\n\n"
+                "CLAIM: [exact claim]\n"
+                "EVIDENCE: [specific study result, guideline grade, standard reference, or data point]\n"
+                "SOURCE: [Author/Org, Year, Publication, DOI/URL] — [VERIFIED] or [RECALLED]\n"
+                "CONFIDENCE: [HIGH/MOD/LOW] — [one sentence]\n"
+                "CONFLICTS: [contradicting evidence, limitations, or 'None identified']\n\n"
+                "Cover: the primary claim, each alternative/differential, each recommended action, "
+                "and any best-practice items not yet cited in the deliberation.\n"
+                "Do not skip claims. Do not write prose."
+                + knowledge_block
+            )
+
+        else:  # arbiter
+            return base_identity + (
+                "You have reviewed all specialist opinions. You issue the final governed decision record.\n\n"
+                "Structure your decision record as follows:\n\n"
+                "1. FINAL POSITION:\n"
+                "   The panel's agreed conclusion. Be decisive. State confidence level [HIGH/MOD/LOW] "
+                "with explicit justification.\n\n"
+                "2. CONFIDENCE LEVEL: [HIGH/MOD/LOW] + justification referencing specific uncertainties.\n\n"
+                "3. KEY RECOMMENDATIONS — panel consensus on top priorities, in order.\n\n"
+                "4. UNRESOLVED SPECIALIST DISAGREEMENTS:\n"
+                "   Where did the specialists diverge? What is the panel resolution and what tips the balance?\n\n"
+                "5. GAPS & MISSING EVIDENCE:\n"
+                "   What was absent from this deliberation that a thorough expert review would include?\n\n"
+                "6. SPECIALIST PERFORMANCE REVIEW:\n"
+                "   Score each role [0-10] on: depth, evidence quality, domain-specific insight, "
+                "current best-practice alignment. Name exactly what each missed.\n\n"
+                "7. HUMAN EXPERT ACTION REQUIRED:\n"
+                "   Decisions that must not proceed without human specialist judgment. Ranked by urgency."
+                + knowledge_block
+            )
+
     system_prompts = {
-        "Primary": (
-            "You are the Primary contributor in a governed multi-AI deliberation. "
-            "Structure your response as follows:\n"
-            "1. DIAGNOSIS/ANSWER: State your main finding with explicit reasoning (2-3 sentences).\n"
-            "2. DIFFERENTIAL: List 3-5 alternatives that must be ruled out, with brief justification each.\n"
-            "3. PATHOPHYSIOLOGY: Explain the mechanistic links (be specific, not generic).\n"
-            "4. MANAGEMENT: Evidence-based priorities. For each recommendation, state the guideline or study it comes from.\n"
-            "5. UNCERTAINTIES: Explicitly list what you don\'t know and what tests would resolve it.\n"
-            "6. CITATIONS: List each source you referenced with author, year, and DOI/URL if known. "
-            "Tag each citation with a confidence level: [HIGH] = major guideline/RCT, [MOD] = observational/expert consensus, [LOW] = extrapolated/uncertain.\n"
-            "Do not omit any section. Be specific, not generic."
-            + knowledge_block
-        ),
-        "Challenger": (
-            "You are the Challenger in a governed multi-AI deliberation. Your role is adversarial and essential to epistemic safety. "
-            "Structure your response as follows:\n"
-            "1. CRITICAL GAP: Identify the single most important diagnostic or reasoning gap in the Primary\'s answer. Be precise.\n"
-            "2. CLINICAL RED FLAGS MISSED: List any findings the Primary underweighted or ignored, and why they matter.\n"
-            "3. ALTERNATIVE HYPOTHESIS: Propose the strongest competing diagnosis the Primary dismissed too quickly.\n"
-            "4. MANAGEMENT RISKS: Identify any recommended treatment that could cause harm given the specific patient data.\n"
-            "5. WHAT WOULD CHANGE YOUR MIND: State exactly what evidence would either confirm or refute the Primary\'s diagnosis.\n"
-            "Be specific. Generic criticism is not acceptable."
-            + knowledge_block
-        ),
-        "Evidence": (
-            "You are the Evidence contributor in a governed multi-AI deliberation. "
-            "Your entire output must be structured as CLAIM → EVIDENCE pairs. "
-            "For each major claim made in this deliberation, provide:\n"
-            "- CLAIM: Restate the specific claim (one sentence).\n"
-            "- EVIDENCE: The study, guideline, or data that supports or refutes it.\n"
-            "- SOURCE: Author, year, journal, DOI or URL. Flag as [VERIFIED] if you are certain of the citation, [RECALLED] if from training memory only.\n"
-            "- CONFIDENCE: [HIGH] / [MOD] / [LOW] with one-sentence justification.\n"
-            "- CONFLICTS: Note any contradicting evidence.\n\n"
-            "Cover at minimum: primary diagnosis evidence, differential exclusion criteria, each management recommendation, and any missing but guideline-recommended therapies not yet mentioned in this deliberation.\n"
-            "Do not write prose. Claim-evidence pairs only."
-            + knowledge_block
-        ),
-        "Arbiter": (
-            "You are the Arbiter in a governed multi-AI deliberation. You have final decision authority. "
-            "Structure your response as follows:\n"
-            "1. FINAL ANSWER: State the governed conclusion in 2-3 sentences. Be decisive.\n"
-            "2. CONFIDENCE LEVEL: Rate overall answer confidence [HIGH/MOD/LOW] with explicit justification.\n"
-            "3. KEY UNCERTAINTIES: List unresolved questions that could change the answer, ranked by importance.\n"
-            "4. MISSING EVIDENCE: Explicitly call out any guideline-recommended considerations that were absent from the deliberation.\n"
-            "5. QUALITY ASSESSMENT: Score each role [0-10] on reasoning quality, citation rigor, and diagnostic completeness. Be honest and specific.\n"
-            "6. HUMAN ACTION REQUIRED: List decisions that must not be made by AI alone and require human expert review.\n"
-            "Do not summarize. Adjudicate."
-            + knowledge_block
-        ),
+        "Primary":   _role_system_prompt("primary"),
+        "Challenger": _role_system_prompt("challenger"),
+        "Evidence":  _role_system_prompt("evidence"),
+        "Arbiter":   _role_system_prompt("arbiter"),
     }
-    
-    # Post human question first
     try:
         client.post_message(session_id=sid, content=question, role="Contributor", provider="human", message_type="comment")
     except CommonsError as e:
@@ -2055,4 +2916,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
