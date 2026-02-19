@@ -195,3 +195,47 @@ class CommonsClient:
         """Download a full auditor bundle ZIP in a single call."""
         r = self._get(f"/audit/bundle/{session_id}")
         return r.content
+
+    # ------------------------------------------------------------------
+    # Governed inference (INF-01 — key isolation)
+    # ------------------------------------------------------------------
+
+    def infer(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        prompt: str,
+        system: str = "",
+        provider: str = "groq",
+        model: Optional[str] = None,
+        message_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        POST /sessions/{session_id}/inference
+
+        INF-01: All AI model calls must go through this method.
+        Commons holds provider API keys; this client never touches them.
+
+        Returns:
+            {
+                "response":   "<model response text>",
+                "provider":   "<provider used>",
+                "model":      "<model used>",
+                "message_id": "<stored message UUID>",
+                "role":       "<role>",
+                "governed":   True,
+            }
+        """
+        payload: Dict[str, Any] = {
+            "role":     role,
+            "prompt":   prompt,
+            "system":   system,
+            "provider": provider,
+        }
+        if model:
+            payload["model"] = model
+        if message_type:
+            payload["message_type"] = message_type
+
+        return self._post(f"/sessions/{session_id}/inference", payload).json()
