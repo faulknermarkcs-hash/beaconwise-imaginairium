@@ -373,6 +373,12 @@ def _select_model_for_role(
     
     return chosen
 
+# Roles where provider collision with Primary = self-arbitration → hard block
+_ARBITER_EXCLUSIVE_ROLES = {"Arbiter"}
+# Roles where collision is undesirable but advisory only
+_DIVERSITY_PREFERRED_ROLES = {"Challenger"}
+
+
 def _call_with_governed_inference(
     client: "CommonsClient",
     role_route: "RoleRoute",
@@ -381,6 +387,7 @@ def _call_with_governed_inference(
     session_id: str,
     sticky: bool,
     state: Dict[str, Any],
+    committed_providers: Dict[str, str] = None,  # role -> provider already assigned
 ) -> Tuple[str, "ModelSpec", List[str]]:
     """
     INF-01: Governed inference path.
@@ -389,9 +396,56 @@ def _call_with_governed_inference(
     then delegates the actual API call to Commons via client.infer().
     The UI never touches provider API keys — Commons holds them.
 
-    Returns: (response_text, successful_model, tried_models_list)
+    committed_providers: providers already assigned to other roles this run.
+        Used to enforce hard diversity constraints BEFORE attempting a call:
+        - Arbiter may NEVER use the same provider as Primary (hard block)
+        - Challenger should prefer a different provider (advisory, best-effort)
+
+    Returns: (response_text, successful_model, tried_models_list, epack_meta)
     Raises: RuntimeError if all candidates fail
+    Raises: GovernanceViolation if diversity constraint cannot be satisfied
     """
+    committed_providers = committed_providers or {}
+    primary_provider = committed_providers.get("Primary", "")
+    role = role_route.role
+
+    # ── Hard constraint: Arbiter must never share a provider with Primary ──
+    # This is proxy self-arbitration — the same model family proposes and
+    # adjudicates. If no diverse provider is available, halt the deliberation
+    # rather than produce a governance-invalid result.
+    if role in _ARBITER_EXCLUSIVE_ROLES and primary_provider:
+        diverse_candidates = [
+            m for m in role_route.candidates
+            if m.provider.lower() != primary_provider.lower()
+        ]
+        if not diverse_candidates:
+            raise RuntimeError(
+                f"GOVERNANCE BLOCK — {role} cannot proceed: all available providers "
+                f"({[m.provider for m in role_route.candidates]}) match Primary's provider "
+                f"'{primary_provider}'. Self-arbitration would violate TEK INF-DIV. "
+                f"Restore provider access for anthropic or deepseek and retry."
+            )
+        # Restrict candidates to diverse options only
+        role_route = RoleRoute(
+            role=role_route.role,
+            candidates=diverse_candidates,
+            strategy=role_route.strategy,
+            pinned=role_route.pinned if (role_route.pinned and role_route.pinned in diverse_candidates) else diverse_candidates[0],
+        )
+
+    # ── Advisory: prefer diverse provider for Challenger ──────────────────
+    # Not a hard block, but try diverse candidates first
+    if role in _DIVERSITY_PREFERRED_ROLES and primary_provider:
+        diverse = [m for m in role_route.candidates if m.provider.lower() != primary_provider.lower()]
+        same = [m for m in role_route.candidates if m.provider.lower() == primary_provider.lower()]
+        if diverse:
+            role_route = RoleRoute(
+                role=role_route.role,
+                candidates=diverse + same,  # diverse first, same as last-resort fallback
+                strategy=role_route.strategy,
+                pinned=diverse[0],
+            )
+
     # Select first candidate via routing strategy (UI-side — no keys involved)
     first = _select_model_for_role(role_route, session_id, sticky, state)
     ordered = [first] + [m for m in role_route.candidates if m != first]
@@ -400,6 +454,11 @@ def _call_with_governed_inference(
     last_error = None
 
     for spec in ordered:
+        # Re-enforce Arbiter hard constraint in fallback loop
+        if role in _ARBITER_EXCLUSIVE_ROLES and primary_provider:
+            if spec.provider.lower() == primary_provider.lower():
+                tried.append(f"{spec.display_name()}:BLOCKED(self-arbitration)")
+                continue
         try:
             result = client.infer(
                 session_id=session_id,
@@ -2412,7 +2471,11 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 try:
                     response_text, chosen_model, tried, epack_meta = _call_with_governed_inference(
                         client, route, system_prompts[role_name], convo_context,
-                        sid, sticky_models, st.session_state["routing_state"]
+                        sid, sticky_models, st.session_state["routing_state"],
+                        committed_providers={
+                            r: m.split("/")[0].lower()
+                            for r, m in active_models_this_turn.items()
+                        },
                     )
                     active_models_this_turn[role_name] = chosen_model.display_name()
                     failover_history[role_name] = tried
@@ -2426,7 +2489,16 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                     if msg_id:
                         st.session_state.setdefault("current_run_message_ids", set()).add(msg_id)
                 except RuntimeError as e:
-                    st.error(f"{role_name} failed: {e}")
+                    err_str = str(e)
+                    if "GOVERNANCE BLOCK" in err_str:
+                        st.error(
+                            f"🚨 **Deliberation halted — governance constraint violated**\n\n"
+                            f"{err_str}\n\n"
+                            f"The panel cannot produce a valid {role_name} decision under current "
+                            f"provider availability. This is a safety stop, not a bug."
+                        )
+                    else:
+                        st.error(f"{role_name} failed: {err_str}")
                     return
 
             # Display role header with actual model used
@@ -2498,14 +2570,30 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     except Exception:
         pass
     
+    # ── Mark deliberation complete in session state ───────────────────────────
+    st.session_state["deliberation_complete"] = True
+
     if diversity["diversity_ok"]:
-        st.success("✓ Governed deliberation complete. Provider diversity confirmed. All turns recorded in EPACK audit trail.")
+        st.success(
+            "✓ Deliberation complete — provider diversity confirmed. "
+            "Scroll up to review the full panel output above.",
+            icon="✅",
+        )
     else:
         st.warning(
             "⚠ Deliberation complete with reduced provider diversity. "
-            "Results should be treated as preliminary — review provider assignments above before acting on conclusions."
+            "Results are preliminary — review provider assignments. "
+            "Scroll up to read the panel output.",
+            icon="⚠️",
         )
-    st.rerun()  # Reload page to populate Evidence and Decision tabs
+
+    # Anchor so the page doesn't jump — no st.rerun() here.
+    # The inline rendering above already shows all role outputs.
+    # Tabs (Evidence, Decision, Audit) refresh on next manual navigation.
+    st.markdown(
+        '<div id="deliberation-end" style="height:1px;"></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
