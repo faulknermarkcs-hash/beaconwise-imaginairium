@@ -18,6 +18,184 @@ import importlib.util
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+# ── Disagreement Telemetry Engine ─────────────────────────────────────────────
+
+def _compute_telemetry(role_responses: Dict[str, str]) -> Dict[str, Any]:
+    """
+    Compute disagreement and consensus metrics from role response texts.
+    Pure text-signal analysis — no additional LLM calls required.
+
+    Metrics produced:
+      divergence_score   0-100  Primary vs Challenger semantic opposition
+      evidence_confidence       weighted mean of [HIGH/MOD/LOW] tags in Evidence
+      consensus_score    0-100  How strongly Arbiter converged vs stayed uncertain
+      reasoning_entropy         Lexical diversity across all 4 responses (0-1)
+      flags                     List of governance alerts
+    """
+    import re, math
+
+    primary   = role_responses.get("Primary", "")
+    challenger = role_responses.get("Challenger", "")
+    evidence  = role_responses.get("Evidence", "")
+    arbiter   = role_responses.get("Arbiter", "")
+
+    flags: List[str] = []
+
+    # ── Divergence: Challenger opposition strength ──────────────────────────
+    # Signals: adversarial keywords, negation density, explicit refutations
+    opposition_patterns = [
+        r"\bincorrect\b", r"\bmissed\b", r"\bfails to\b", r"\bignores\b",
+        r"\bcritical gap\b", r"\bweak\w*\b", r"\boverlook\w*\b",
+        r"\bdisagree\w*\b", r"\bcontradicts\b", r"\brefut\w*\b",
+        r"\bnot supported\b", r"\bflawed\b", r"\berror\b",
+        r"\balternative hypothesis\b", r"\bcompeting diagnosis\b",
+    ]
+    opp_hits = sum(
+        len(re.findall(p, challenger.lower()))
+        for p in opposition_patterns
+    )
+    # Normalise: 0 hits → 0, 15+ hits → 100
+    divergence_score = min(100, int((opp_hits / 15) * 100))
+    if divergence_score >= 70:
+        flags.append("⚠ High Primary-Challenger divergence — competing diagnoses present")
+    elif divergence_score <= 15:
+        flags.append("ℹ Low Challenger opposition — possible echo-chamber risk")
+
+    # ── Evidence confidence distribution ───────────────────────────────────
+    high_n = len(re.findall(r"\[HIGH\]", evidence, re.IGNORECASE))
+    mod_n  = len(re.findall(r"\[MOD\]",  evidence, re.IGNORECASE))
+    low_n  = len(re.findall(r"\[LOW\]",  evidence, re.IGNORECASE))
+    total_tags = high_n + mod_n + low_n or 1
+    evidence_confidence = round((high_n * 1.0 + mod_n * 0.5 + low_n * 0.1) / total_tags, 2)
+    recalled_n  = len(re.findall(r"\[RECALLED\]",  evidence, re.IGNORECASE))
+    verified_n  = len(re.findall(r"\[VERIFIED\]",  evidence, re.IGNORECASE))
+    if recalled_n > verified_n:
+        flags.append("⚠ Evidence leans on RECALLED citations — verification recommended")
+
+    # ── Consensus score: Arbiter decisiveness ──────────────────────────────
+    uncertainty_patterns = [
+        r"\buncertain\w*\b", r"\bunclear\b", r"\bcannot exclude\b",
+        r"\bmay\b", r"\bmight\b", r"\bcould\b", r"\bpossibly\b",
+        r"\bpotentially\b", r"\bmore information\b", r"\bfurther testing\b",
+        r"\bremains unclear\b",
+    ]
+    confidence_patterns = [
+        r"\bdefinitively\b", r"\bclearly\b", r"\bstrongly\b",
+        r"\bmost likely\b", r"\bevidence supports\b", r"\bconclusion\b",
+        r"\bfinal answer\b", r"\bmandate\b", r"\bconfirm\w*\b",
+    ]
+    unc_hits = sum(len(re.findall(p, arbiter.lower())) for p in uncertainty_patterns)
+    conf_hits = sum(len(re.findall(p, arbiter.lower())) for p in confidence_patterns)
+    total_signals = unc_hits + conf_hits or 1
+    consensus_score = min(100, int((conf_hits / total_signals) * 100))
+    if consensus_score < 35:
+        flags.append("⚠ Low Arbiter consensus — deliberation unresolved, human review critical")
+    elif consensus_score >= 75:
+        flags.append("✓ Strong Arbiter consensus reached")
+
+    # ── Reasoning entropy: lexical diversity across all roles ──────────────
+    def _token_set(text: str) -> set:
+        return set(re.findall(r"\b[a-z]{4,}\b", text.lower()))
+
+    sets = [_token_set(t) for t in [primary, challenger, evidence, arbiter] if t]
+    if len(sets) >= 2:
+        all_tokens = set.union(*sets)
+        intersection = set.intersection(*sets)
+        entropy = round(1.0 - (len(intersection) / len(all_tokens)), 3) if all_tokens else 0.0
+    else:
+        entropy = 0.0
+
+    if entropy < 0.5:
+        flags.append("ℹ Low reasoning diversity — models may share similar training priors")
+
+    # ── Arbiter confidence label extraction ────────────────────────────────
+    conf_match = re.search(r"CONFIDENCE LEVEL[:\s]+\[?(HIGH|MOD|LOW)\]?", arbiter, re.IGNORECASE)
+    arbiter_confidence_label = conf_match.group(1).upper() if conf_match else "UNKNOWN"
+
+    return {
+        "divergence_score":        divergence_score,
+        "evidence_confidence":     evidence_confidence,
+        "consensus_score":         consensus_score,
+        "reasoning_entropy":       entropy,
+        "arbiter_confidence_label": arbiter_confidence_label,
+        "evidence_tags":           {"HIGH": high_n, "MOD": mod_n, "LOW": low_n},
+        "citation_tags":           {"VERIFIED": verified_n, "RECALLED": recalled_n},
+        "flags":                   flags,
+    }
+
+
+def _render_telemetry_bar(tel: Dict[str, Any]) -> None:
+    """Render disagreement telemetry inline after deliberation completes."""
+    div  = tel["divergence_score"]
+    cons = tel["consensus_score"]
+    ent  = tel["reasoning_entropy"]
+    conf_label = tel["arbiter_confidence_label"]
+    ev_tags = tel["evidence_tags"]
+    cite_tags = tel["citation_tags"]
+    flags = tel["flags"]
+
+    def _bar_color(score: int, invert: bool = False) -> str:
+        if invert:
+            score = 100 - score
+        if score >= 70: return "#e05c5c"
+        if score >= 40: return "#f0a500"
+        return "#5bc45b"
+
+    def _gauge(label: str, value: int, color: str, suffix: str = "") -> str:
+        return (
+            f'<div style="margin-bottom:8px;">'            f'<div style="display:flex;justify-content:space-between;font-size:0.78em;margin-bottom:3px;">'            f'<span style="color:#aaa;">{label}</span>'            f'<span style="color:{color};font-weight:600;">{value}{suffix}</span></div>'            f'<div style="background:#1a1a1a;border-radius:4px;height:6px;">'            f'<div style="background:{color};width:{value}%;height:6px;border-radius:4px;transition:width 0.4s;"></div>'            f'</div></div>'
+        )
+
+    div_color  = _bar_color(div)
+    cons_color = _bar_color(cons, invert=False) if cons >= 40 else "#e05c5c"
+    ent_pct    = int(ent * 100)
+
+    conf_colors = {"HIGH": "#5bc45b", "MOD": "#f0a500", "LOW": "#e05c5c", "UNKNOWN": "#666"}
+    conf_color  = conf_colors.get(conf_label, "#666")
+
+    st.markdown("---")
+    st.markdown(
+        '<div style="font-size:0.82em;font-weight:700;color:#888;letter-spacing:0.08em;margin-bottom:8px;">'
+        '📊 DELIBERATION TELEMETRY</div>',
+        unsafe_allow_html=True,
+    )
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.markdown(
+            _gauge("Primary↔Challenger Divergence", div, div_color, "%") +
+            _gauge("Arbiter Consensus", cons, cons_color, "%"),
+            unsafe_allow_html=True,
+        )
+
+    with col2:
+        st.markdown(
+            _gauge("Reasoning Entropy", ent_pct, "#5b9bd5", "%") +
+            f'<div style="font-size:0.78em;color:#aaa;margin-top:4px;">'
+            f'Evidence: <span style="color:#5bc45b;">{ev_tags["HIGH"]}×HIGH</span> · '
+            f'<span style="color:#f0a500;">{ev_tags["MOD"]}×MOD</span> · '
+            f'<span style="color:#e05c5c;">{ev_tags["LOW"]}×LOW</span></div>',
+            unsafe_allow_html=True,
+        )
+
+    with col3:
+        st.markdown(
+            f'<div style="font-size:0.78em;color:#aaa;margin-bottom:6px;">Arbiter Confidence</div>'            f'<div style="font-size:1.6em;font-weight:800;color:{conf_color};margin-bottom:4px;">{conf_label}</div>'            f'<div style="font-size:0.75em;color:#555;">'
+            f'✓ {cite_tags["VERIFIED"]} verified · ⚡ {cite_tags["RECALLED"]} recalled</div>',
+            unsafe_allow_html=True,
+        )
+
+    if flags:
+        for flag in flags:
+            color = "#e05c5c" if "⚠" in flag else ("#5bc45b" if "✓" in flag else "#888")
+            st.markdown(
+                f'<div style="font-size:0.78em;color:{color};margin-top:4px;padding:4px 8px;'
+                f'background:rgba(255,255,255,0.03);border-left:2px solid {color};border-radius:0 4px 4px 0;">'                f'{flag}</div>',
+                unsafe_allow_html=True,
+            )
+
+
 import streamlit as st
 import streamlit.components.v1 as components
 
@@ -655,6 +833,21 @@ def render_context_bar() -> None:
         )
     
     st.markdown(f'<div style="font-size:0.8em;color:#666;margin-top:4px;"><b>Providers:</b> {provider_pills}</div>', unsafe_allow_html=True)
+
+    # Telemetry summary strip (shown after any deliberation has run)
+    tel = st.session_state.get("deliberation_telemetry")
+    if tel:
+        conf_label = tel.get("arbiter_confidence_label", "?")
+        div_score  = tel.get("divergence_score", 0)
+        cons_score = tel.get("consensus_score", 0)
+        conf_colors = {"HIGH": "#5bc45b", "MOD": "#f0a500", "LOW": "#e05c5c", "UNKNOWN": "#888"}
+        cc = conf_colors.get(conf_label, "#888")
+        div_color  = "#e05c5c" if div_score >= 70 else ("#f0a500" if div_score >= 40 else "#5bc45b")
+        cons_color = "#5bc45b" if cons_score >= 60 else ("#f0a500" if cons_score >= 35 else "#e05c5c")
+        st.markdown(
+            f'<div style="display:flex;gap:16px;font-size:0.75em;margin-top:2px;flex-wrap:wrap;">'            f'<span style="color:#555;">Last deliberation →</span>'            f'<span>Divergence: <b style="color:{div_color};">{div_score}%</b></span>'            f'<span>Consensus: <b style="color:{cons_color};">{cons_score}%</b></span>'            f'<span>Confidence: <b style="color:{cc};">{conf_label}</b></span>'            f'</div>',
+            unsafe_allow_html=True,
+        )
     st.divider()
 
 def _do_bootstrap(base: str, ws_name: str) -> None:
@@ -1090,6 +1283,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Track active models and failover attempts for audit export
     active_models_this_turn = {}
     failover_history = {}
+    role_responses: Dict[str, str] = {}  # for telemetry
 
     st.markdown("---")
     
@@ -1179,6 +1373,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                     )
                     active_models_this_turn[role_name] = chosen_model.display_name()
                     failover_history[role_name] = tried
+                    role_responses[role_name] = response_text
                 except RuntimeError as e:
                     st.error(f"{role_name} failed: {e}")
                     return
@@ -1222,6 +1417,12 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             # Extend context for next role
             convo_context += f"\n\n{role_name}: {response_text}"
 
+    # Compute disagreement telemetry from completed responses
+    if len(role_responses) >= 2:
+        telemetry = _compute_telemetry(role_responses)
+        st.session_state["deliberation_telemetry"] = telemetry
+        _render_telemetry_bar(telemetry)
+    
     # Store active models + failover history for governance banner + audit export
     st.session_state["active_models"] = active_models_this_turn
     st.session_state["failover_history"] = failover_history
