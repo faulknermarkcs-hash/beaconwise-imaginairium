@@ -51,13 +51,15 @@ class CommonsClient:
         raise CommonsError(f"HTTP {r.status_code}: {detail}")
 
     def _get(self, path: str) -> requests.Response:
-        r = requests.get(self._url(path), headers=self._headers(), timeout=20)
+        timeout_s = float(os.environ.get("IMAGINAIRIUM_HTTP_TIMEOUT_S", "60"))
+        r = requests.get(self._url(path), headers=self._headers(), timeout=timeout_s)
         if r.status_code >= 400:
             self._raise(r)
         return r
 
     def _post(self, path: str, payload: Dict[str, Any]) -> requests.Response:
-        r = requests.post(self._url(path), headers=self._headers(), json=payload, timeout=20)
+        timeout_s = float(os.environ.get("IMAGINAIRIUM_HTTP_TIMEOUT_S", "90"))
+        r = requests.post(self._url(path), headers=self._headers(), json=payload, timeout=timeout_s)
         if r.status_code >= 400:
             self._raise(r)
         return r
@@ -176,7 +178,11 @@ class CommonsClient:
     def get_tecl_events(self, epack_id: str, limit: int = 200) -> Dict[str, Any]:
         """Fetch recent TE-CL stage events for an EPACK id (UI convenience, not audit-grade verification)."""
         url = f"{self._base}/tecl/events/{epack_id}"
-        r = requests.get(url, headers=self._headers(), params={"limit": limit}, timeout=20)
+        timeout_s = float(os.environ.get("IMAGINAIRIUM_HTTP_TIMEOUT_S", "60"))
+        r = requests.get(url, headers=self._headers(), params={"limit": limit}, timeout=timeout_s)
+        # Commons may not implement TE-CL endpoints yet. Treat as optional telemetry.
+        if r.status_code == 404:
+            return {}
         if r.status_code != 200:
             raise CommonsError(f"TE-CL events fetch failed: {r.status_code} {r.text}")
         return r.json()
@@ -185,7 +191,11 @@ class CommonsClient:
     def get_tecl_bundle(self, epack_id: str) -> bytes:
         """Download TE-CL artifacts ZIP for an EPACK id (UI convenience)."""
         url = f"{self._base}/tecl/bundle/{epack_id}"
-        r = requests.get(url, headers=self._headers(), timeout=40)
+        timeout_s = float(os.environ.get("IMAGINAIRIUM_HTTP_TIMEOUT_S", "90"))
+        r = requests.get(url, headers=self._headers(), timeout=timeout_s)
+        # Commons may not implement TE-CL endpoints yet. Treat as optional.
+        if r.status_code == 404:
+            return b""
         if r.status_code != 200:
             raise CommonsError(f"TE-CL bundle fetch failed: {r.status_code} {r.text}")
         return r.content
