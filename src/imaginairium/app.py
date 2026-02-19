@@ -221,6 +221,11 @@ def _call_with_governed_inference(
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = str(e)
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "INF-01 provider fallback: role=%s provider=%s model=%s error=%s",
+                role_route.role, spec.provider, spec.model, str(e)[:200]
+            )
             continue
 
     raise RuntimeError(
@@ -754,7 +759,7 @@ def render_sidebar() -> Dict[str, Any]:
         st.session_state["providers"] = st.multiselect(
             "Active providers",
             ["openai","anthropic","groq","deepseek"],
-            default=st.session_state.get("providers", ["groq","deepseek"]),
+            default=st.session_state.get("providers", ["groq","deepseek","openai","anthropic"]),
         )
 
     # ── TESTER / DETERMINISM ─────────────────────────────────────────────────
@@ -1643,3 +1648,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
