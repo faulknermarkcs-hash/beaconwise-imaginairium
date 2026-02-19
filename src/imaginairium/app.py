@@ -1166,7 +1166,11 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             }
             bg, fg, icon = role_colors.get(role_name, ("#111","#aaa","⚪"))
 
-            # Call with failover
+            # Call with failover — guard against duplicate role execution
+            if role_name in active_models_this_turn:
+                # Already completed this role (retry loop guard)
+                continue
+
             with st.spinner(f"{role_name} deliberating…"):
                 try:
                     response_text, chosen_model, tried = _call_with_governed_inference(
@@ -1197,11 +1201,20 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 f'white-space:pre-wrap;">{summary_text.replace("<","<").replace(">",">")}</div>',
                 unsafe_allow_html=True
             )
-            
-            # Show full response in expander if truncated
+
+            # Show full response in expander — downgrade headers to avoid H1/H2 giant rendering
             if len(response_text) > 250:
                 with st.expander("📄 Show full response"):
-                    st.markdown(response_text)
+                    # Downgrade markdown headers: ## → bold, # → bold
+                    import re as _re
+                    safe_md = _re.sub(r'(?m)^#{1,6}\s+', '**', response_text)
+                    safe_md = _re.sub(r'(\*\*[^\n]+)', r'\1**', safe_md)
+                    st.markdown(
+                        f'<div style="font-size:0.9em;line-height:1.7;">',
+                        unsafe_allow_html=True
+                    )
+                    st.markdown(safe_md)
+                    st.markdown('</div>', unsafe_allow_html=True)
 
             # INF-01: Message is stored atomically in Commons by the inference endpoint.
             # No separate post_message call needed — governed inference handles storage.
