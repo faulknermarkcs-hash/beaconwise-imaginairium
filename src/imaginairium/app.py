@@ -1481,15 +1481,21 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Routing mode + sticky setting from sidebar
     rotation_mode = st.session_state.get("rotation_mode", "round_robin")
     sticky_models = st.session_state.get("sticky_models_enabled", True)
+    # NOTE: Avoid reading st.session_state from worker threads. Capture routing_state in main thread.
+    routing_state = st.session_state.get("routing_state")
+    if routing_state is None:
+        routing_state = {}
+        st.session_state["routing_state"] = routing_state
     
     # Update route strategies based on user selection
     for r in routes.values():
         r.strategy = rotation_mode
     
     # Routing state (persistent across turns for round-robin + sticky)
-    if "routing_state" not in st.session_state:
-        st.session_state["routing_state"] = {}
-    
+    if "routing_state" in st.session_state:
+        routing_state = st.session_state["routing_state"]
+    else:
+        st.session_state["routing_state"] = routing_state
     # System prompts for each role
     # ── Knowledge context injection ──────────────────────────────────────────
     knowledge_context = st.session_state.get("knowledge_context", "").strip()
@@ -2539,7 +2545,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 context,
                 sid,
                 sticky_models,
-                st.session_state["routing_state"],
+                routing_state,
                 committed_providers=committed,
             )
 
@@ -3338,4 +3344,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
