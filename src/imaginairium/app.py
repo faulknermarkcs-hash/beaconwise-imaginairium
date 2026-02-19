@@ -2321,6 +2321,13 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     failover_history = {}
     role_responses: Dict[str, str] = {}  # for telemetry
 
+    # ── Run isolation: track message IDs written in THIS deliberation run ──
+    # The Conversation view filters to these IDs so previous runs on the same
+    # session don't appear alongside the current run's output.
+    st.session_state["current_run_message_ids"] = set()
+    import datetime as _dt
+    st.session_state["current_run_started_at"] = _dt.datetime.now(_dt.timezone.utc).isoformat()
+
     st.markdown("---")
     
     # Progress tracker (collapsible)
@@ -2414,6 +2421,10 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                     st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
                     if epack_meta.get("diversity_flag"):
                         st.session_state["diversity_warning"] = True
+                    # Track this message ID for run-isolation filtering
+                    msg_id = epack_meta.get("epack_block_id") or epack_meta.get("epack_head")
+                    if msg_id:
+                        st.session_state.setdefault("current_run_message_ids", set()).add(msg_id)
                 except RuntimeError as e:
                     st.error(f"{role_name} failed: {e}")
                     return
@@ -2761,10 +2772,30 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.markdown("---")
         st.markdown("### Conversation")
         
-        msgs = st.session_state.get("messages", [])
+        all_msgs = st.session_state.get("messages", [])
+        run_start = st.session_state.get("current_run_started_at")
+        showing_filtered = False
+
+        if all_msgs and run_start:
+            # Filter to messages from current deliberation run onwards
+            msgs = [
+                m for m in all_msgs
+                if (m.get("created_at") or "0") >= run_start
+            ]
+            if len(msgs) < len(all_msgs):
+                showing_filtered = True
+        else:
+            msgs = all_msgs
+
         if not msgs:
             st.caption("No messages loaded yet.")
         else:
+            if showing_filtered:
+                older_count = len(all_msgs) - len(msgs)
+                st.markdown(
+                    f'<div style="font-size:0.75em;color:#555;padding:4px 0;margin-bottom:4px;">'                    f'Showing current deliberation only — '                    f'<span style="color:#5b9bd5;cursor:pointer;">'                    f'{older_count} message(s) from previous run(s) hidden</span></div>',
+                    unsafe_allow_html=True,
+                )
             _role_styles = {
                 "Primary":     ("#0d1f33", "#5b9bd5", "🔵"),
                 "Challenger":  ("#2a0d0d", "#e05c5c", "🔴"),
