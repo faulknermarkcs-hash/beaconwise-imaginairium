@@ -512,6 +512,11 @@ def _fetch_server_security_status(client: CommonsClient, *, ttl_s: int = 10) -> 
     if cache and (now - float(cache.get("ts", 0))) < ttl_s:
         return cache.get("data") or {}
 
+    # TE-CL server telemetry is optional and Commons may not implement /tecl/* yet.
+    # Disable by default to avoid noisy 404s and misleading UI states.
+    if os.getenv("IMAGINAIRIUM_ENABLE_TECL_TELEMETRY", "0") != "1":
+        return {}
+
     data: dict = {"degraded": False, "warnings": [], "events": []}
     try:
         epack_id = os.getenv("COMMONS_TECL_SERVER_LEDGER_ID", "__commons_server__")
@@ -1113,6 +1118,13 @@ def _do_bootstrap(base: str, ws_name: str) -> None:
     st.session_state["token"]        = new_token
     st.session_state["base_url"]     = base
     st.session_state["workspace_id"] = ws_id
+    # Workspace-scoped capability tokens cannot read sessions from a different
+    # workspace. Clear any prior session/message state to prevent 403 loops.
+    st.session_state["session_id"] = ""
+    st.session_state["session_title"] = ""
+    st.session_state.pop("messages", None)
+    st.session_state.pop("deliberation_telemetry", None)
+    st.session_state.pop("_server_security_cache", None)
     st.rerun()
 
 
@@ -1162,9 +1174,22 @@ def render_sidebar() -> Dict[str, Any]:
     with col2:
         if st.button("Apply", use_container_width=True,
                      help="Connect with an existing token"):
-            st.session_state["base_url"]     = st.session_state.get("_staged_url", _url_val).strip() or _DEFAULT_COMMONS_URL
-            st.session_state["token"]        = st.session_state.get("_staged_tok", _tok_val).strip()
-            st.session_state["workspace_id"] = st.session_state.get("_staged_ws",  _ws_val).strip()
+            new_base = st.session_state.get("_staged_url", _url_val).strip() or _DEFAULT_COMMONS_URL
+            new_tok  = st.session_state.get("_staged_tok", _tok_val).strip()
+            new_ws   = st.session_state.get("_staged_ws",  _ws_val).strip()
+
+            # If connection context changes, clear any prior session state.
+            # Otherwise: token(workspace A) + session_id(workspace B) => 403 on /messages.
+            if (new_base != st.session_state.get("base_url")) or (new_ws != st.session_state.get("workspace_id")) or (new_tok != st.session_state.get("token")):
+                st.session_state["session_id"] = ""
+                st.session_state["session_title"] = ""
+                st.session_state.pop("messages", None)
+                st.session_state.pop("deliberation_telemetry", None)
+                st.session_state.pop("_server_security_cache", None)
+
+            st.session_state["base_url"]     = new_base
+            st.session_state["token"]        = new_tok
+            st.session_state["workspace_id"] = new_ws
             st.rerun()
 
     st.sidebar.divider()
@@ -1423,7 +1448,16 @@ def render_session_controls(client: CommonsClient) -> None:
                 st.success("✓ Messages reloaded")
                 st.rerun()  # Reload page to populate all tabs
             except Exception as e:
-                st.error(f"Reload failed: {e}")
+                # Common failure: token is scoped to a different workspace than this session.
+                # Clear session to avoid repeated 403 loops that look like "providers failed".
+                if "HTTP 403" in str(e) or "403" in str(e):
+                    st.session_state["session_id"] = ""
+                    st.session_state["session_title"] = ""
+                    st.session_state.pop("messages", None)
+                    st.error("Session access denied (403). Your token/workspace changed. Create a new session.")
+                    st.rerun()
+                else:
+                    st.error(f"Reload failed: {e}")
 
 def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
     """Run full multi-AI governed deliberation via Commons inference endpoint.
