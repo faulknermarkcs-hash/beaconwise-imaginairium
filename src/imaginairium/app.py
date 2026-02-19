@@ -1221,6 +1221,12 @@ def render_sidebar() -> Dict[str, Any]:
             help="When enabled, each session uses the same model for each role unless it fails."
         )
 
+        st.session_state["fast_parallel"] = st.toggle(
+            "Faster cycles (run Challenger+Evidence in parallel)",
+            value=st.session_state.get("fast_parallel", True),
+            help="Cuts wall-clock time by running two roles concurrently after Primary. Arbiter still runs last."
+        )
+
     # ── TRANSPARENCY ─────────────────────────────────────────────────────────
     with st.sidebar.expander("🔍 Transparency", expanded=False):
         st.session_state["ui_show_why"]     = st.toggle("Show “Why this answer?”",  value=st.session_state.get("ui_show_why", True))
@@ -2444,24 +2450,24 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     turn_container = st.container()
 
     with turn_container:
-        for idx, role_name in enumerate(["Primary", "Challenger", "Evidence", "Arbiter"]):
-            # Update progress tracker
+        # "fast_parallel" runs Challenger + Evidence concurrently after Primary.
+        fast_parallel = bool(st.session_state.get("fast_parallel", True))
+
+        def _render_progress(active_idx: int) -> None:
             with progress_container:
                 cols = st.columns(4)
                 for i, rname in enumerate(role_names):
                     with cols[i]:
-                        if i < idx:
-                            # Completed
+                        if i < active_idx:
                             st.markdown(
                                 f'<div style="text-align:center;padding:8px;border-radius:6px;'
                                 f'background:#0d2a0d;border:2px solid #5bc45b;">'
                                 f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
                                 f'<div style="font-size:0.75em;color:#5bc45b;margin-top:4px;font-weight:600;">✓ Done</div>'
                                 f'</div>',
-                                unsafe_allow_html=True
+                                unsafe_allow_html=True,
                             )
-                        elif i == idx:
-                            # Active
+                        elif i == active_idx:
                             st.markdown(
                                 f'<div style="text-align:center;padding:8px;border-radius:6px;'
                                 f'background:#0d1f33;border:2px solid #5b9bd5;'
@@ -2469,110 +2475,174 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                                 f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
                                 f'<div style="font-size:0.75em;color:#5b9bd5;margin-top:4px;font-weight:600;">Active...</div>'
                                 f'</div>',
-                                unsafe_allow_html=True
+                                unsafe_allow_html=True,
                             )
                         else:
-                            # Waiting
                             st.markdown(
                                 f'<div style="text-align:center;padding:8px;border-radius:6px;'
                                 f'background:#1a1a1a;opacity:0.5;">'
                                 f'<div style="font-size:1.3em;">{role_icons[rname]}</div>'
                                 f'<div style="font-size:0.75em;color:#666;margin-top:4px;">Waiting</div>'
                                 f'</div>',
-                                unsafe_allow_html=True
+                                unsafe_allow_html=True,
                             )
-            route = routes[role_name]
-            mtype_map = {
-                "Primary": "proposal", "Challenger": "challenge",
-                "Evidence": "evidence", "Arbiter": "arbitration"
-            }
-            mtype = mtype_map[role_name]
-            
+
+        def _render_role(role_name: str, response_text: str) -> None:
             role_colors = {
-                "Primary":    ("#0d1f33", "#5b9bd5", "🔵"),
+                "Primary": ("#0d1f33", "#5b9bd5", "🔵"),
                 "Challenger": ("#2a0d0d", "#e05c5c", "🔴"),
-                "Evidence":   ("#0d2a0d", "#5bc45b", "🟢"),
-                "Arbiter":    ("#1a0d2a", "#9b6be0", "🟣"),
+                "Evidence": ("#0d2a0d", "#5bc45b", "🟢"),
+                "Arbiter": ("#1a0d2a", "#9b6be0", "🟣"),
             }
-            bg, fg, icon = role_colors.get(role_name, ("#111","#aaa","⚪"))
-
-            # Call with failover — guard against duplicate role execution
-            if role_name in active_models_this_turn:
-                # Already completed this role (retry loop guard)
-                continue
-
-            with st.spinner(f"{role_name} deliberating…"):
-                try:
-                    response_text, chosen_model, tried, epack_meta = _call_with_governed_inference(
-                        client, route, system_prompts[role_name], convo_context,
-                        sid, sticky_models, st.session_state["routing_state"],
-                        committed_providers={
-                            r: m.split("/")[0].lower()
-                            for r, m in active_models_this_turn.items()
-                        },
-                    )
-                    active_models_this_turn[role_name] = chosen_model.display_name()
-                    failover_history[role_name] = tried
-                    role_responses[role_name] = response_text
-                    # Store per-role EPACK metadata for audit export + diversity alert
-                    st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
-                    if epack_meta.get("diversity_flag"):
-                        st.session_state["diversity_warning"] = True
-                    # Track this message ID for run-isolation filtering
-                    msg_id = epack_meta.get("epack_block_id") or epack_meta.get("epack_head")
-                    if msg_id:
-                        st.session_state.setdefault("current_run_message_ids", set()).add(msg_id)
-                except RuntimeError as e:
-                    err_str = str(e)
-                    if "GOVERNANCE BLOCK" in err_str:
-                        st.error(
-                            f"🚨 **Deliberation halted — governance constraint violated**\n\n"
-                            f"{err_str}\n\n"
-                            f"The panel cannot produce a valid {role_name} decision under current "
-                            f"provider availability. This is a safety stop, not a bug."
-                        )
-                    else:
-                        st.error(f"{role_name} failed: {err_str}")
-                    return
-
-            # Display role header with actual model used
+            bg, fg, icon = role_colors.get(role_name, ("#111", "#aaa", "⚪"))
             st.markdown(
                 f'<div style="border-left:3px solid {fg};padding:6px 14px 2px 14px;'
                 f'background:{bg};border-radius:0 6px 0 0;margin-top:10px;">'
                 f'<span style="color:{fg};font-weight:700;font-size:0.88em;">{icon} {role_name}</span>'
-                f'<span style="color:#555;font-size:0.72em;margin-left:8px;">{active_models_this_turn[role_name]}</span>'
+                f'<span style="color:#555;font-size:0.72em;margin-left:8px;">{active_models_this_turn.get(role_name, "")}</span>'
                 f'</div>',
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
-            
-            # Display summary (first 250 chars) with expandable full text
             summary_text = response_text[:250] + "..." if len(response_text) > 250 else response_text
             st.markdown(
                 f'<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'
                 f'border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'
                 f'white-space:pre-wrap;">{summary_text.replace("<","<").replace(">",">")}</div>',
-                unsafe_allow_html=True
+                unsafe_allow_html=True,
             )
-
-            # Show full response in expander — downgrade headers to avoid H1/H2 giant rendering
             if len(response_text) > 250:
                 with st.expander("📄 Show full response"):
-                    # Downgrade markdown headers: ## → bold, # → bold
                     import re as _re
                     safe_md = _re.sub(r'(?m)^#{1,6}\s+', '**', response_text)
                     safe_md = _re.sub(r'(\*\*[^\n]+)', r'\1**', safe_md)
-                    st.markdown(
-                        f'<div style="font-size:0.9em;line-height:1.7;">',
-                        unsafe_allow_html=True
-                    )
+                    st.markdown('<div style="font-size:0.9em;line-height:1.7;">', unsafe_allow_html=True)
                     st.markdown(safe_md)
                     st.markdown('</div>', unsafe_allow_html=True)
 
-            # INF-01: Message is stored atomically in Commons by the inference endpoint.
-            # No separate post_message call needed — governed inference handles storage.
+        def _ingest(role_name: str, response_text: str, chosen_model, tried, epack_meta: Dict[str, Any]) -> None:
+            active_models_this_turn[role_name] = chosen_model.display_name()
+            failover_history[role_name] = tried
+            role_responses[role_name] = response_text
+            st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
+            if epack_meta.get("diversity_flag"):
+                st.session_state["diversity_warning"] = True
+            msg_id = epack_meta.get("epack_block_id") or epack_meta.get("epack_head")
+            if msg_id:
+                st.session_state.setdefault("current_run_message_ids", set()).add(msg_id)
 
-            # Extend context for next role
-            convo_context += f"\n\n{role_name}: {response_text}"
+        def _call(role_name: str, context: str, committed: Dict[str, str]):
+            route = routes[role_name]
+            return _call_with_governed_inference(
+                client,
+                route,
+                system_prompts[role_name],
+                context,
+                sid,
+                sticky_models,
+                st.session_state["routing_state"],
+                committed_providers=committed,
+            )
+
+        # Primary (always first)
+        _render_progress(0)
+        with st.spinner("Primary deliberating…"):
+            try:
+                response_text, chosen_model, tried, epack_meta = _call(
+                    "Primary",
+                    convo_context,
+                    committed={r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()},
+                )
+                _ingest("Primary", response_text, chosen_model, tried, epack_meta)
+            except RuntimeError as e:
+                err_str = str(e)
+                if "GOVERNANCE BLOCK" in err_str:
+                    st.error(
+                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                        f"{err_str}\n\n"
+                        "The panel cannot produce a valid Primary decision under current provider availability."
+                    )
+                else:
+                    st.error(f"Primary failed: {err_str}")
+                return
+        _render_progress(1)
+        _render_role("Primary", role_responses["Primary"])
+        convo_context += f"\n\nPrimary: {role_responses['Primary']}"
+
+        committed_after_primary = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+
+        # Challenger + Evidence (parallel if enabled)
+        if fast_parallel:
+            import concurrent.futures as _cf
+            with st.spinner("Challenger + Evidence deliberating…"):
+                with _cf.ThreadPoolExecutor(max_workers=2) as ex:
+                    futs = {
+                        ex.submit(_call, "Challenger", convo_context, committed_after_primary): "Challenger",
+                        ex.submit(_call, "Evidence", convo_context, committed_after_primary): "Evidence",
+                    }
+                    results: Dict[str, Any] = {}
+                    for fut in _cf.as_completed(futs):
+                        rname = futs[fut]
+                        try:
+                            results[rname] = fut.result()
+                        except RuntimeError as e:
+                            err_str = str(e)
+                            if "GOVERNANCE BLOCK" in err_str:
+                                st.error(
+                                    "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                                    f"{err_str}\n\n"
+                                    f"The panel cannot produce a valid {rname} decision under current provider availability."
+                                )
+                            else:
+                                st.error(f"{rname} failed: {err_str}")
+                            return
+            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                response_text, chosen_model, tried, epack_meta = results[rname]
+                _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                _render_progress(idx + 1)
+                _render_role(rname, response_text)
+                convo_context += f"\n\n{rname}: {response_text}"
+        else:
+            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                _render_progress(idx)
+                with st.spinner(f"{rname} deliberating…"):
+                    try:
+                        response_text, chosen_model, tried, epack_meta = _call(rname, convo_context, committed_after_primary)
+                        _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                    except RuntimeError as e:
+                        err_str = str(e)
+                        if "GOVERNANCE BLOCK" in err_str:
+                            st.error(
+                                "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                                f"{err_str}\n\n"
+                                f"The panel cannot produce a valid {rname} decision under current provider availability."
+                            )
+                        else:
+                            st.error(f"{rname} failed: {err_str}")
+                        return
+                _render_role(rname, response_text)
+                convo_context += f"\n\n{rname}: {response_text}"
+
+        # Arbiter (last)
+        _render_progress(3)
+        committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+        with st.spinner("Arbiter deliberating…"):
+            try:
+                response_text, chosen_model, tried, epack_meta = _call("Arbiter", convo_context, committed_final)
+                _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
+            except RuntimeError as e:
+                err_str = str(e)
+                if "GOVERNANCE BLOCK" in err_str:
+                    st.error(
+                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                        f"{err_str}\n\n"
+                        "The panel cannot produce a valid Arbiter decision under current provider availability."
+                    )
+                else:
+                    st.error(f"Arbiter failed: {err_str}")
+                return
+        _render_progress(4)
+        _render_role("Arbiter", role_responses["Arbiter"])
+        convo_context += f"\n\nArbiter: {role_responses['Arbiter']}"
 
     # ── Provider diversity check (before telemetry) ──────────────────────────
     diversity = _check_provider_diversity(active_models_this_turn, failover_history)
