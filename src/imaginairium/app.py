@@ -95,21 +95,36 @@ _MODEL_REGISTRY: Dict[str, List[ModelSpec]] = {
 }
 
 def _build_default_routes(providers_active: List[str]) -> Dict[str, RoleRoute]:
-    """Build default role routes from active providers. Round-robin by default."""
+    """Build default role routes from active providers.
+
+    Each role is assigned a DEDICATED provider by cycling across the active
+    provider list. With 4 providers: Primary=groq, Challenger=openai,
+    Evidence=anthropic, Arbiter=deepseek. With 2 providers they alternate.
+    Remaining providers are appended as fallback candidates (INF-01 logs
+    any fallback via WARNING rather than failing silently).
+    """
+    roles = ["Primary", "Challenger", "Evidence", "Arbiter"]
+
     all_specs = []
     for p in providers_active:
         all_specs.extend(_MODEL_REGISTRY.get(p, []))
-    
+
     if not all_specs:
-        # Fallback if no providers configured
-        all_specs = [ModelSpec("groq", "llama-3.3-70b-versatile", "", 1, 1, 3)]
-    
-    return {
-        "Primary":    RoleRoute("Primary",    all_specs[:], strategy="round_robin"),
-        "Challenger": RoleRoute("Challenger", all_specs[:], strategy="round_robin"),
-        "Evidence":   RoleRoute("Evidence",   all_specs[:], strategy="round_robin"),
-        "Arbiter":    RoleRoute("Arbiter",    all_specs[:], strategy="round_robin"),
-    }
+        fallback_spec = ModelSpec("groq", "llama-3.3-70b-versatile", "", 1, 1, 3)
+        return {role: RoleRoute(role, [fallback_spec], strategy="pinned", pinned=fallback_spec)
+                for role in roles}
+
+    routes = {}
+    for i, role in enumerate(roles):
+        primary_provider = providers_active[i % len(providers_active)]
+        primary_specs = _MODEL_REGISTRY.get(primary_provider, [])
+        if not primary_specs:
+            primary_specs = all_specs[:1]
+        other_specs = [s for s in all_specs if s.provider != primary_provider]
+        candidates = primary_specs + other_specs
+        routes[role] = RoleRoute(role, candidates, strategy="pinned", pinned=primary_specs[0])
+
+    return routes
 
 def _select_model_for_role(
     role_route: RoleRoute,
@@ -1648,4 +1663,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
