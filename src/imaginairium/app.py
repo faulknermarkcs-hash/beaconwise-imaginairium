@@ -410,7 +410,15 @@ def _call_with_governed_inference(
                 model=spec.model,
             )
             tried.append(f"{spec.display_name()}:ok")
-            return result["response"], spec, tried
+            # Build epack_meta from Commons response — empty defaults if Commons
+            # is running an older version that doesn't return these fields yet
+            epack_meta = {
+                "epack_block_id":    result.get("epack_block_id"),
+                "epack_head":        result.get("epack_head"),
+                "validator_results": result.get("validator_results", []),
+                "diversity_flag":    result.get("diversity_flag", False),
+            }
+            return result["response"], spec, tried, epack_meta
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = str(e)
@@ -3107,3 +3115,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
