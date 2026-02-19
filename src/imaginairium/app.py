@@ -791,6 +791,165 @@ def render_logo_nameplate() -> None:
     )
     st.divider()
 
+
+def _check_provider_diversity(active_models: dict, failover_history: dict) -> dict:
+    """
+    Analyse provider assignments across roles and return a diversity report.
+    
+    Returns:
+        homogeneous_roles: list of roles sharing the same provider
+        unique_providers:  number of distinct providers used
+        provider_map:      {role: provider_name}
+        failed_roles:      roles that fell back from their intended provider
+        diversity_ok:      bool — True if deliberation is epistemically diverse
+        warnings:          list of governance warning strings
+    """
+    import re as _re
+
+    def _extract_provider(model_str: str) -> str:
+        """Extract provider name from 'provider/model@version' string."""
+        if "/" in model_str:
+            return model_str.split("/")[0].lower()
+        return model_str.lower()
+
+    provider_map = {
+        role: _extract_provider(model)
+        for role, model in active_models.items()
+    }
+
+    # Count provider usage
+    from collections import Counter
+    provider_counts = Counter(provider_map.values())
+    unique_providers = len(provider_counts)
+    total_roles = len(active_models)
+
+    # Find roles sharing a provider
+    shared = {}
+    for provider, count in provider_counts.items():
+        if count > 1:
+            roles_on_provider = [r for r, p in provider_map.items() if p == provider]
+            shared[provider] = roles_on_provider
+
+    homogeneous_roles = [role for roles in shared.values() for role in roles]
+
+    # Identify fallback roles
+    failed_roles = {}
+    for role, history in failover_history.items():
+        fails = [h for h in history if h.endswith(":fail")]
+        if fails:
+            intended = _extract_provider(fails[0].replace(":fail", ""))
+            actual = provider_map.get(role, "unknown")
+            if intended != actual:
+                failed_roles[role] = {"intended": intended, "actual": actual}
+
+    # Diversity is OK if ≥3 unique providers or no provider handles >2 roles
+    max_per_provider = max(provider_counts.values()) if provider_counts else 0
+    diversity_ok = unique_providers >= 3 and max_per_provider <= 2
+
+    warnings = []
+
+    if not diversity_ok:
+        if unique_providers == 1:
+            warnings.append(
+                f"🚨 CRITICAL: All {total_roles} roles ran on a single provider "
+                f"({list(provider_counts.keys())[0]}). This is a single-model "
+                f"deliberation — not multi-specialist. Results have NO epistemic diversity."
+            )
+        elif unique_providers == 2 and max_per_provider >= 3:
+            warnings.append(
+                f"⚠ HIGH RISK: {max_per_provider} of {total_roles} roles share the same provider. "
+                f"Deliberation diversity is severely compromised."
+            )
+        else:
+            dominated = [(p, len(r)) for p, r in shared.items()]
+            for prov, count in dominated:
+                roles_list = ", ".join(shared[prov])
+                warnings.append(
+                    f"⚠ Provider homogeneity: {prov} handled {count} roles "
+                    f"({roles_list}). Specialist independence reduced."
+                )
+
+    if failed_roles:
+        for role, info in failed_roles.items():
+            warnings.append(
+                f"↩ {role} fell back: {info['intended']} → {info['actual']}. "
+                f"Intended specialist model unavailable."
+            )
+
+    # Critical safety implication for medical/legal contexts
+    if not diversity_ok and any(
+        r in homogeneous_roles for r in ["Challenger", "Arbiter"]
+    ):
+        warnings.append(
+            "🚨 SAFETY FLAG: Challenger and/or Arbiter share a provider with Primary. "
+            "The adversarial check and final decision may reflect the same model's priors. "
+            "Confidence claims from this deliberation should be treated as PRELIMINARY ONLY."
+        )
+
+    return {
+        "homogeneous_roles": homogeneous_roles,
+        "unique_providers":  unique_providers,
+        "provider_map":      provider_map,
+        "failed_roles":      failed_roles,
+        "diversity_ok":      diversity_ok,
+        "warnings":          warnings,
+        "provider_counts":   dict(provider_counts),
+    }
+
+
+def _render_diversity_alert(diversity: dict) -> None:
+    """Render provider diversity banner inline in the deliberation view."""
+    if diversity["diversity_ok"]:
+        # Green confirmation — subtle
+        providers = ", ".join(
+            f"{r}: {p}" for r, p in diversity["provider_map"].items()
+        )
+        st.markdown(
+            f'<div style="border-left:3px solid #5bc45b;padding:6px 12px;'            f'background:rgba(91,196,91,0.06);border-radius:0 4px 4px 0;'            f'font-size:0.78em;color:#5bc45b;margin:4px 0;">'            f'✓ Provider diversity confirmed — {diversity["unique_providers"]} distinct providers '            f'({providers})</div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    # Non-diverse — show warning prominently
+    severity_color = "#e05c5c" if diversity["unique_providers"] <= 2 else "#f0a500"
+    severity_bg    = "rgba(224,92,92,0.08)" if diversity["unique_providers"] <= 2 else "rgba(240,165,0,0.08)"
+    border_width   = "4px" if diversity["unique_providers"] == 1 else "3px"
+
+    st.markdown(
+        f'<div style="border-left:{border_width} solid {severity_color};'        f'padding:10px 14px;background:{severity_bg};'        f'border-radius:0 6px 6px 0;margin:8px 0;">',
+        unsafe_allow_html=True,
+    )
+
+    for warn in diversity["warnings"]:
+        icon_color = "#e05c5c" if "🚨" in warn else "#f0a500"
+        st.markdown(
+            f'<div style="font-size:0.82em;color:{icon_color};'            f'margin-bottom:4px;">{warn}</div>',
+            unsafe_allow_html=True,
+        )
+
+    # Show role → provider table
+    st.markdown(
+        '<div style="font-size:0.75em;color:#666;margin-top:8px;">Role assignments this run:</div>',
+        unsafe_allow_html=True,
+    )
+    for role, provider in diversity["provider_map"].items():
+        fail_info = diversity["failed_roles"].get(role)
+        if fail_info:
+            badge = (
+                f'<span style="color:#f0a500;">↩ fell back from '                f'{fail_info["intended"]}</span>'
+            )
+        else:
+            badge = '<span style="color:#5bc45b;">✓</span>'
+        st.markdown(
+            f'<div style="font-size:0.78em;padding:2px 0;">'            f'<b style="color:#aaa;">{role}:</b> '            f'<code style="font-size:0.9em;color:#5b9bd5;">{provider}</code> '            f'{badge}</div>',
+            unsafe_allow_html=True,
+        )
+
+    st.markdown('</div>', unsafe_allow_html=True)
+
+    # Telemetry tag so context bar can reflect it
+    st.session_state["diversity_warning"] = not diversity["diversity_ok"]
+
 def render_context_bar() -> None:
     """Always-visible status bar with copy buttons for session/workspace IDs."""
     session_id = st.session_state.get("session_id") or ""
@@ -839,6 +998,14 @@ def render_context_bar() -> None:
     if detected_domain:
         st.markdown(
             f'<div style="font-size:0.78em;margin-top:2px;">'            f'<span style="color:#555;">Panel: </span>'            f'<span style="color:#9b6be0;font-weight:600;">{detected_domain}</span>'            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+    # Diversity warning strip
+    diversity_warn = st.session_state.get("diversity_warning", False)
+    if diversity_warn:
+        st.markdown(
+            '<div style="font-size:0.75em;padding:3px 8px;background:rgba(224,92,92,0.12);'            'border-left:3px solid #e05c5c;border-radius:0 4px 4px 0;margin:2px 0;'            'color:#e05c5c;">⚠ Provider diversity compromised — see deliberation for details</div>',
             unsafe_allow_html=True,
         )
 
@@ -2278,12 +2445,25 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             # Extend context for next role
             convo_context += f"\n\n{role_name}: {response_text}"
 
-    # Compute disagreement telemetry from completed responses
+    # ── Provider diversity check (before telemetry) ──────────────────────────
+    diversity = _check_provider_diversity(active_models_this_turn, failover_history)
+    st.session_state["provider_diversity"] = diversity
+    _render_diversity_alert(diversity)
+
+    # ── Disagreement telemetry ────────────────────────────────────────────────
     if len(role_responses) >= 2:
         telemetry = _compute_telemetry(role_responses)
+        # If diversity is compromised, cap telemetry divergence score
+        # (same-provider models will always show artificially low divergence)
+        if not diversity["diversity_ok"]:
+            telemetry["divergence_score"] = min(telemetry["divergence_score"], 30)
+            telemetry["flags"].insert(0,
+                "⚠ Divergence score capped — provider homogeneity detected; "
+                "true inter-model disagreement cannot be measured"
+            )
         st.session_state["deliberation_telemetry"] = telemetry
         _render_telemetry_bar(telemetry)
-    
+
     # Store active models + failover history for governance banner + audit export
     st.session_state["active_models"] = active_models_this_turn
     st.session_state["failover_history"] = failover_history
@@ -2295,7 +2475,13 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     except Exception:
         pass
     
-    st.success("✓ Governed deliberation complete. All turns recorded in EPACK audit trail.")
+    if diversity["diversity_ok"]:
+        st.success("✓ Governed deliberation complete. Provider diversity confirmed. All turns recorded in EPACK audit trail.")
+    else:
+        st.warning(
+            "⚠ Deliberation complete with reduced provider diversity. "
+            "Results should be treated as preliminary — review provider assignments above before acting on conclusions."
+        )
     st.rerun()  # Reload page to populate Evidence and Decision tabs
 
 
@@ -2916,3 +3102,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
