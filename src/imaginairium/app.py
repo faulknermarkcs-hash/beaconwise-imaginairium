@@ -180,105 +180,49 @@ def _select_model_for_role(
     
     return chosen
 
-def _call_model(spec: ModelSpec, system: str, user_msg: str, api_key: str) -> str:
-    """
-    Low-level model call. Returns response text or raises exception.
-    Caller handles failover.
-    """
-    import requests as _r
-    
-    endpoints = {
-        "openai":    "https://api.openai.com/v1/chat/completions",
-        "groq":      "https://api.groq.com/openai/v1/chat/completions",
-        "deepseek":  "https://api.deepseek.com/v1/chat/completions",
-        "anthropic": "https://api.anthropic.com/v1/messages",
-    }
-    
-    if spec.provider not in endpoints:
-        raise ValueError(f"Unsupported provider: {spec.provider}")
-    
-    url = endpoints[spec.provider]
-    
-    # Anthropic uses different API shape
-    if spec.provider == "anthropic":
-        r = _r.post(
-            url,
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": spec.model,
-                "max_tokens": 1024,
-                "system": system,
-                "messages": [{"role": "user", "content": user_msg}],
-            },
-            timeout=30,
-        )
-        if r.status_code != 200:
-            raise RuntimeError(f"Anthropic API {r.status_code}: {r.text[:200]}")
-        return r.json()["content"][0]["text"].strip()
-    
-    # OpenAI-compatible (openai, groq, deepseek)
-    r = _r.post(
-        url,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "model": spec.model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user_msg},
-            ],
-            "temperature": 0.7,
-            "max_tokens": 800,
-        },
-        timeout=30,
-    )
-    
-    if r.status_code != 200:
-        raise RuntimeError(f"{spec.provider} API {r.status_code}: {r.text[:200]}")
-    
-    return r.json()["choices"][0]["message"]["content"].strip()
-
-def _call_with_failover(
-    role_route: RoleRoute,
+def _call_with_governed_inference(
+    client: "CommonsClient",
+    role_route: "RoleRoute",
     system: str,
     user_msg: str,
-    keys: Dict[str, str],
     session_id: str,
     sticky: bool,
     state: Dict[str, Any],
-) -> Tuple[str, ModelSpec, List[str]]:
+) -> Tuple[str, "ModelSpec", List[str]]:
     """
-    Call AI with automatic failover through candidate pool.
-    
+    INF-01: Governed inference path.
+
+    Selects a provider/model via the routing strategy (UI concern),
+    then delegates the actual API call to Commons via client.infer().
+    The UI never touches provider API keys — Commons holds them.
+
     Returns: (response_text, successful_model, tried_models_list)
     Raises: RuntimeError if all candidates fail
     """
-    # Select first candidate via routing strategy
+    # Select first candidate via routing strategy (UI-side — no keys involved)
     first = _select_model_for_role(role_route, session_id, sticky, state)
-    
-    # Build ordered attempt list: selected first, then remaining candidates
     ordered = [first] + [m for m in role_route.candidates if m != first]
-    
+
     tried = []
     last_error = None
-    
+
     for spec in ordered:
-        if spec.provider not in keys or not keys[spec.provider]:
-            tried.append(f"{spec.display_name()}:no_key")
-            continue
-        
         try:
-            response = _call_model(spec, system, user_msg, keys[spec.provider])
+            result = client.infer(
+                session_id=session_id,
+                role=role_route.role,
+                prompt=user_msg,
+                system=system,
+                provider=spec.provider,
+                model=spec.model,
+            )
             tried.append(f"{spec.display_name()}:ok")
-            return response, spec, tried
+            return result["response"], spec, tried
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = str(e)
             continue
-    
+
     raise RuntimeError(
         f"All providers failed for {role_route.role}. "
         f"Tried: {tried}. Last error: {last_error}"
@@ -903,18 +847,14 @@ def render_session_controls(client: CommonsClient) -> None:
                 st.error(f"Reload failed: {e}")
 
 def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
-    """Run full multi-AI governed deliberation with model routing + failover."""
+    """Run full multi-AI governed deliberation via Commons inference endpoint.
+
+    INF-01: All model calls are routed through client.infer() → Commons
+    POST /sessions/{id}/inference. The UI holds no provider API keys.
+    """
     import os as _os
 
     providers_active = st.session_state.get("providers", ["openai","groq","deepseek","anthropic"])
-    
-    # API keys from env
-    keys = {
-        "openai":    _os.environ.get("OPENAI_API_KEY",""),
-        "groq":      _os.environ.get("GROQ_API_KEY",""),
-        "deepseek":  _os.environ.get("DEEPSEEK_API_KEY",""),
-        "anthropic": _os.environ.get("ANTHROPIC_API_KEY",""),
-    }
 
     # Build routing configuration from active providers
     routes = _build_default_routes(providers_active)
@@ -1031,9 +971,9 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             # Call with failover
             with st.spinner(f"{role_name} deliberating…"):
                 try:
-                    response_text, chosen_model, tried = _call_with_failover(
-                        route, system_prompts[role_name], convo_context,
-                        keys, sid, sticky_models, st.session_state["routing_state"]
+                    response_text, chosen_model, tried = _call_with_governed_inference(
+                        client, route, system_prompts[role_name], convo_context,
+                        sid, sticky_models, st.session_state["routing_state"]
                     )
                     active_models_this_turn[role_name] = chosen_model.display_name()
                     failover_history[role_name] = tried
@@ -1056,7 +996,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             st.markdown(
                 f'<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'
                 f'border-radius:0 0 6px 0;margin-bottom:2px;font-size:0.9em;line-height:1.6;'
-                f'white-space:pre-wrap;">{summary_text.replace("<","&lt;").replace(">","&gt;")}</div>',
+                f'white-space:pre-wrap;">{summary_text.replace("<","<").replace(">",">")}</div>',
                 unsafe_allow_html=True
             )
             
@@ -1065,15 +1005,8 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 with st.expander("📄 Show full response"):
                     st.markdown(response_text)
 
-            # Post to Commons for governance audit
-            try:
-                client.post_message(
-                    session_id=sid, content=response_text,
-                    role=role_name, provider=chosen_model.provider,
-                    message_type=mtype, model=chosen_model.model,
-                )
-            except CommonsError:
-                pass  # audit failure should not break UX
+            # INF-01: Message is stored atomically in Commons by the inference endpoint.
+            # No separate post_message call needed — governed inference handles storage.
 
             # Extend context for next role
             convo_context += f"\n\n{role_name}: {response_text}"
@@ -1374,7 +1307,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                 provider = m.get("provider") or ""
                 ts = m.get("created_at") or m.get("ts") or m.get("timestamp") or ""
                 ts_short = ts[:19].replace("T", " ") if ts else ""
-                body = (m.get("content") or "").replace("<", "&lt;").replace(">", "&gt;")
+                body = (m.get("content") or "").replace("<", "<").replace(">", ">")
                 bg, fg, icon = _role_styles.get(role, ("#111", "#aaa", "⚪"))
                 p_tag = f' <span style="color:#444;font-size:0.72em;">via {provider}</span>' if provider and provider != "human" else ""
                 t_tag = f' <span style="color:#444;font-size:0.72em;">{ts_short}</span>' if ts_short else ""
@@ -1388,7 +1321,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                 # Show summary (first 250 chars) with expandable full text
                 content = m.get("content") or ""
                 summary_body = (content[:250] + "...") if len(content) > 250 else content
-                summary_body = summary_body.replace("<", "&lt;").replace(">", "&gt;")
+                summary_body = summary_body.replace("<", "<").replace(">", ">")
                 
                 st.markdown(
                     f'''<div style="background:#0d0d0d;border-left:3px solid {fg};padding:10px 14px;'''
@@ -1710,4 +1643,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
