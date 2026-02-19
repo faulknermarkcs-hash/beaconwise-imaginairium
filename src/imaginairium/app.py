@@ -777,6 +777,130 @@ def render_sidebar() -> Dict[str, Any]:
             default=st.session_state.get("providers", ["groq","deepseek","openai","anthropic"]),
         )
 
+    # ── KNOWLEDGE CONTEXT ───────────────────────────────────────────────────
+    with st.sidebar.expander("📚 Knowledge Context", expanded=False):
+        st.caption(
+            "Inject domain knowledge, current guidelines, or key studies. "
+            "This context is prepended to every role\'s system prompt and logged "
+            "as a governed artifact in the audit chain."
+        )
+
+        # ── URL fetcher ───────────────────────────────────────────────────────
+        st.markdown("**Fetch from URL**")
+        url_input = st.text_input(
+            "Guidelines URL",
+            value="",
+            placeholder="https://kdigo.org/guidelines/diabetes/",
+            key="_kc_url_input",
+            help="Paste a link to a guidelines page. The readable text will be extracted and appended to the context below.",
+        )
+        col_fetch, col_clear = st.columns([2, 1])
+        with col_fetch:
+            do_fetch = st.button("🔗 Fetch & append", key="_kc_fetch_btn", use_container_width=True)
+        with col_clear:
+            do_clear_urls = st.button("✕ Clear", key="_kc_clear_btn", use_container_width=True)
+
+        if do_fetch and url_input.strip():
+            with st.spinner(f"Fetching {url_input.strip()}…"):
+                try:
+                    import requests as _req
+                    from html.parser import HTMLParser as _HTMLParser
+
+                    class _TextExtractor(_HTMLParser):
+                        """Minimal HTML→text extractor — no external deps required."""
+                        SKIP_TAGS = {"script", "style", "noscript", "head", "meta", "link", "nav", "footer"}
+
+                        def __init__(self):
+                            super().__init__()
+                            self._skip = 0
+                            self.chunks: list = []
+
+                        def handle_starttag(self, tag, attrs):
+                            if tag in self.SKIP_TAGS:
+                                self._skip += 1
+
+                        def handle_endtag(self, tag):
+                            if tag in self.SKIP_TAGS and self._skip:
+                                self._skip -= 1
+
+                        def handle_data(self, data):
+                            if not self._skip:
+                                text = data.strip()
+                                if text:
+                                    self.chunks.append(text)
+
+                        def get_text(self, sep="\n") -> str:
+                            return sep.join(self.chunks)
+
+                    resp = _req.get(
+                        url_input.strip(),
+                        headers={"User-Agent": "BeaconWise-ImaginAIrium/1.0 (guidelines fetch; contact beaconwise.ai)"},
+                        timeout=15,
+                        allow_redirects=True,
+                    )
+                    resp.raise_for_status()
+
+                    extractor = _TextExtractor()
+                    extractor.feed(resp.text)
+                    raw_text = extractor.get_text()
+
+                    # Truncate to ~6000 chars to stay within prompt budget
+                    MAX_CHARS = 6000
+                    if len(raw_text) > MAX_CHARS:
+                        raw_text = raw_text[:MAX_CHARS] + f"\n[...truncated at {MAX_CHARS} chars — paste full text manually if needed]"
+
+                    domain = url_input.strip().split("/")[2] if "/" in url_input else url_input
+                    header = f"\n\n--- SOURCE: {domain} ({url_input.strip()}) ---\n"
+                    appended = (st.session_state.get("knowledge_context") or "") + header + raw_text
+                    st.session_state["knowledge_context"] = appended
+
+                    word_count = len(raw_text.split())
+                    st.success(f"✓ Fetched ~{word_count} words from {domain}")
+                    st.rerun()
+
+                except Exception as _e:
+                    st.error(f"Fetch failed: {_e}  \nTry pasting the text manually instead.")
+
+        if do_clear_urls:
+            st.session_state["knowledge_context"] = ""
+            st.rerun()
+
+        # Track which URLs have been fetched this session
+        if "fetched_urls" not in st.session_state:
+            st.session_state["fetched_urls"] = []
+        if do_fetch and url_input.strip() and url_input.strip() not in st.session_state["fetched_urls"]:
+            st.session_state["fetched_urls"].append(url_input.strip())
+        if st.session_state["fetched_urls"]:
+            st.caption("**Loaded sources:**")
+            for u in st.session_state["fetched_urls"]:
+                st.caption(f"• {u}")
+
+        st.divider()
+
+        # ── Manual text area ─────────────────────────────────────────────────
+        st.markdown("**Manual context / notes**")
+        st.session_state["knowledge_context"] = st.text_area(
+            "Domain context / guidelines",
+            value=st.session_state.get("knowledge_context", ""),
+            height=180,
+            placeholder=(
+                "Paste current guidelines, key studies, or domain constraints here.\n\n"
+                "Example:\n"
+                "- KDIGO 2022: SGLT2 inhibitors (empagliflozin, dapagliflozin) are now "
+                "first-line therapy for diabetic CKD with eGFR ≥20.\n"
+                "- ADA 2024: Target HbA1c <7% for most adults with diabetes.\n"
+                "- FIDELIO-DKD: Finerenone reduces CKD progression in T2DM."
+            ),
+            help="Injected verbatim into all role system prompts before deliberation runs.",
+            label_visibility="collapsed",
+        )
+
+        if st.session_state.get("knowledge_context", "").strip():
+            word_count = len(st.session_state["knowledge_context"].split())
+            st.caption(f"✓ {word_count} words of context loaded — will be injected into all roles.")
+        else:
+            st.caption("⚠ No context loaded — models rely on training knowledge only.")
+
     # ── TESTER / DETERMINISM ─────────────────────────────────────────────────
     with st.sidebar.expander("🧪 Tester mode", expanded=False):
         st.session_state["deterministic_mode"] = st.toggle(
@@ -892,11 +1016,65 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
         st.session_state["routing_state"] = {}
     
     # System prompts for each role
+    # ── Knowledge context injection ──────────────────────────────────────────
+    knowledge_context = st.session_state.get("knowledge_context", "").strip()
+    knowledge_block = (
+        f"\n\n===INJECTED KNOWLEDGE CONTEXT===\n{knowledge_context}\n"
+        "===END INJECTED CONTEXT===\n"
+        "You MUST incorporate and cite from the above context where relevant. "
+        "Injected context takes precedence over general training knowledge when they conflict.\n"
+    ) if knowledge_context else ""
+
     system_prompts = {
-        "Primary":    "You are a Primary contributor. Answer the question directly in 2-3 concise paragraphs. Be substantive but brief. Cite specific facts.",
-        "Challenger": "You are a Challenger. In 2-3 sentences, identify the key weakness or gap in the Primary's answer. Be specific and constructive.",
-        "Evidence":   "You are an Evidence contributor. Provide 2-3 key supporting citations or data points. Include URLs or DOIs if available. Be concise.",
-        "Arbiter":    "You are an Arbiter. In 2-3 paragraphs: (1) Final answer, (2) Key uncertainties, (3) Quality assessment. Be concise and decisive.",
+        "Primary": (
+            "You are the Primary contributor in a governed multi-AI deliberation. "
+            "Structure your response as follows:\n"
+            "1. DIAGNOSIS/ANSWER: State your main finding with explicit reasoning (2-3 sentences).\n"
+            "2. DIFFERENTIAL: List 3-5 alternatives that must be ruled out, with brief justification each.\n"
+            "3. PATHOPHYSIOLOGY: Explain the mechanistic links (be specific, not generic).\n"
+            "4. MANAGEMENT: Evidence-based priorities. For each recommendation, state the guideline or study it comes from.\n"
+            "5. UNCERTAINTIES: Explicitly list what you don\'t know and what tests would resolve it.\n"
+            "6. CITATIONS: List each source you referenced with author, year, and DOI/URL if known. "
+            "Tag each citation with a confidence level: [HIGH] = major guideline/RCT, [MOD] = observational/expert consensus, [LOW] = extrapolated/uncertain.\n"
+            "Do not omit any section. Be specific, not generic."
+            + knowledge_block
+        ),
+        "Challenger": (
+            "You are the Challenger in a governed multi-AI deliberation. Your role is adversarial and essential to epistemic safety. "
+            "Structure your response as follows:\n"
+            "1. CRITICAL GAP: Identify the single most important diagnostic or reasoning gap in the Primary\'s answer. Be precise.\n"
+            "2. CLINICAL RED FLAGS MISSED: List any findings the Primary underweighted or ignored, and why they matter.\n"
+            "3. ALTERNATIVE HYPOTHESIS: Propose the strongest competing diagnosis the Primary dismissed too quickly.\n"
+            "4. MANAGEMENT RISKS: Identify any recommended treatment that could cause harm given the specific patient data.\n"
+            "5. WHAT WOULD CHANGE YOUR MIND: State exactly what evidence would either confirm or refute the Primary\'s diagnosis.\n"
+            "Be specific. Generic criticism is not acceptable."
+            + knowledge_block
+        ),
+        "Evidence": (
+            "You are the Evidence contributor in a governed multi-AI deliberation. "
+            "Your entire output must be structured as CLAIM → EVIDENCE pairs. "
+            "For each major claim made in this deliberation, provide:\n"
+            "- CLAIM: Restate the specific claim (one sentence).\n"
+            "- EVIDENCE: The study, guideline, or data that supports or refutes it.\n"
+            "- SOURCE: Author, year, journal, DOI or URL. Flag as [VERIFIED] if you are certain of the citation, [RECALLED] if from training memory only.\n"
+            "- CONFIDENCE: [HIGH] / [MOD] / [LOW] with one-sentence justification.\n"
+            "- CONFLICTS: Note any contradicting evidence.\n\n"
+            "Cover at minimum: primary diagnosis evidence, differential exclusion criteria, each management recommendation, and any missing but guideline-recommended therapies not yet mentioned in this deliberation.\n"
+            "Do not write prose. Claim-evidence pairs only."
+            + knowledge_block
+        ),
+        "Arbiter": (
+            "You are the Arbiter in a governed multi-AI deliberation. You have final decision authority. "
+            "Structure your response as follows:\n"
+            "1. FINAL ANSWER: State the governed conclusion in 2-3 sentences. Be decisive.\n"
+            "2. CONFIDENCE LEVEL: Rate overall answer confidence [HIGH/MOD/LOW] with explicit justification.\n"
+            "3. KEY UNCERTAINTIES: List unresolved questions that could change the answer, ranked by importance.\n"
+            "4. MISSING EVIDENCE: Explicitly call out any guideline-recommended considerations that were absent from the deliberation.\n"
+            "5. QUALITY ASSESSMENT: Score each role [0-10] on reasoning quality, citation rigor, and diagnostic completeness. Be honest and specific.\n"
+            "6. HUMAN ACTION REQUIRED: List decisions that must not be made by AI alone and require human expert review.\n"
+            "Do not summarize. Adjudicate."
+            + knowledge_block
+        ),
     }
     
     # Post human question first
@@ -1663,3 +1841,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
