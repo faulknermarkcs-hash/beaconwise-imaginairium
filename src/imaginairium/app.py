@@ -2692,25 +2692,25 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             failover_history[role_name] = tried
             role_responses[role_name] = response_text
 
-# Persist model output as a session message so Evidence/Decision tabs populate.
-# Commons /sessions/{id}/inference returns text but does NOT auto-store messages.
-try:
-    mt_map = {
-        "Primary": "proposal",
-        "Challenger": "challenge",
-        "Evidence": "evidence",
-        "Arbiter": "arbitration",
-    }
-    client.post_message(
-        session_id=sid,
-        content=response_text,
-        role=role_name,
-        provider=getattr(chosen_model, "provider", None) or None,
-        model=getattr(chosen_model, "model", None) or None,
-        message_type=mt_map.get(role_name, "comment"),
-    )
-except Exception:
-    pass
+            # Persist model output as a session message so Evidence/Decision tabs populate.
+            # Commons /sessions/{id}/inference returns text but does NOT auto-store messages.
+            try:
+                mt_map = {
+                    "Primary":    "proposal",
+                    "Challenger": "challenge",
+                    "Evidence":   "evidence",
+                    "Arbiter":    "arbitration",
+                }
+                client.post_message(
+                    session_id=sid,
+                    content=response_text,
+                    role=role_name,
+                    provider=getattr(chosen_model, "provider", None) or None,
+                    model=getattr(chosen_model, "model", None) or None,
+                    message_type=mt_map.get(role_name, "comment"),
+                )
+            except Exception:
+                pass
             st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
             if epack_meta.get("diversity_flag"):
                 st.session_state["diversity_warning"] = True
@@ -2720,9 +2720,9 @@ except Exception:
             # Persist citations returned by Commons for Evidence role
             if role_name == "Evidence" and epack_meta.get("citations"):
                 st.session_state.setdefault("evidence_citations", {})
-                # Key by session_id + ordinal so multiple Evidence calls accumulate
                 run_idx = len(st.session_state["evidence_citations"])
                 st.session_state["evidence_citations"][run_idx] = epack_meta["citations"]
+
 
         def _call(role_name: str, context: str, committed: Dict[str, str]):
             route = routes[role_name]
