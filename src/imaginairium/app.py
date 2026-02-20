@@ -607,7 +607,7 @@ def _call_with_governed_inference(
                 "citations":         result.get("citations", []),  # Evidence role
             }
             _mark_success(spec.provider.lower())
-            return result["response"], spec, tried, epack_meta
+            return (result.get("text") or result.get("response") or ""), spec, tried, epack_meta, spec, tried, epack_meta
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = f"{type(e).__name__}: {repr(e)}"
@@ -2691,6 +2691,26 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             active_models_this_turn[role_name] = chosen_model.display_name()
             failover_history[role_name] = tried
             role_responses[role_name] = response_text
+
+# Persist model output as a session message so Evidence/Decision tabs populate.
+# Commons /sessions/{id}/inference returns text but does NOT auto-store messages.
+try:
+    mt_map = {
+        "Primary": "proposal",
+        "Challenger": "challenge",
+        "Evidence": "evidence",
+        "Arbiter": "arbitration",
+    }
+    client.post_message(
+        session_id=sid,
+        content=response_text,
+        role=role_name,
+        provider=getattr(chosen_model, "provider", None) or None,
+        model=getattr(chosen_model, "model", None) or None,
+        message_type=mt_map.get(role_name, "comment"),
+    )
+except Exception:
+    pass
             st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
             if epack_meta.get("diversity_flag"):
                 st.session_state["diversity_warning"] = True
@@ -2844,7 +2864,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Reload stored messages from Commons
     try:
         msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
+        st.session_state["messages"] = normalize_messages(msgs)
     except Exception:
         pass
     
