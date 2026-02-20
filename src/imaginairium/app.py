@@ -17,6 +17,7 @@ import zipfile
 import importlib.util
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from imaginairium.role_utils import normalize_messages, select_by_role, latest_by_role
 
 # ── Disagreement Telemetry Engine ─────────────────────────────────────────────
 
@@ -1539,7 +1540,7 @@ def render_session_controls(client: CommonsClient) -> None:
         if current_sid:
             try:
                 msgs = client.list_session_messages(session_id=current_sid)
-                st.session_state["messages"] = (
+                st.session_state["messages"] = normalize_messages(
                     (msgs.get("messages") or msgs.get("items") or msgs) 
                     if isinstance(msgs, dict) else msgs
                 )
@@ -2780,7 +2781,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Reload stored messages from Commons
     try:
         msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
+        st.session_state["messages"] = normalize_messages(msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
     except Exception:
         pass
     
@@ -2827,7 +2828,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     if sid and "messages" not in st.session_state:
         try:
             msgs = client.list_session_messages(session_id=sid)
-            st.session_state["messages"] = (
+            st.session_state["messages"] = normalize_messages(
                 (msgs.get("messages") or msgs.get("items") or msgs) 
                 if isinstance(msgs, dict) else msgs
             )
