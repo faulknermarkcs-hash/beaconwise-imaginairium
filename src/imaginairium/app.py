@@ -560,11 +560,16 @@ def _call_with_governed_inference(
     ordered = [first] + [m for m in role_route.candidates if m != first]
 
     tried = []
+
+    failed_this_run = set()
     last_error = None
 
     for spec in ordered:
         if _is_disabled(spec.provider.lower()):
             tried.append(f"{spec.display_name()}:SKIP(circuit-open)")
+            continue
+        if spec.provider.lower() in failed_this_run:
+            tried.append(f"{spec.display_name()}:SKIP(failed-this-run)")
             continue
         # Re-enforce Arbiter hard constraint in fallback loop
         if role in _ARBITER_EXCLUSIVE_ROLES and primary_provider:
@@ -573,7 +578,7 @@ def _call_with_governed_inference(
                 continue
         # Per-provider timeouts: DeepSeek and Anthropic need more runway than Groq.
         # latency_tier: 1=fastest(groq) → 15s, 2→30s, 3→45s, 4→60s, 5→90s
-        _TIMEOUT_BY_LATENCY = {1: 10.0, 2: 18.0, 3: 25.0, 4: 35.0, 5: 45.0}
+        _TIMEOUT_BY_LATENCY = {1: 8.0, 2: 12.0, 3: 16.0, 4: 20.0, 5: 25.0}
         call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
         # Evidence role: request citation resolution from Commons.
@@ -3037,7 +3042,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.caption("All evidence contributions from deliberation. Items without source identifiers are labeled UNVERIFIED MODEL RECALL.")
         
         msgs = st.session_state.get("messages", [])
-        evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
+        evidence_msgs = select_by_role(msgs, "Evidence", "Sources", "Citations", "Grounding")
         
         if not evidence_msgs:
             st.info("No evidence items yet. Run a governed turn to generate evidence.")
