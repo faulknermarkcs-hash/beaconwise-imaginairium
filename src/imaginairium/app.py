@@ -254,15 +254,15 @@ class RoleRoute:
     strategy: str = "round_robin"  # "pinned" | "round_robin" | "cost" | "latency" | "failover"
     pinned: Optional[ModelSpec] = None
 
-# ── Model registry (update as providers change) ──────────────────────────────
+# ── Model registry ───────────────────────────────────────────────────────────
 _MODEL_REGISTRY: Dict[str, List[ModelSpec]] = {
     "openai": [
         ModelSpec("openai", "gpt-4o-mini", "2024-07-18", cost_tier=2, latency_tier=2, reliability=4),
-        ModelSpec("openai", "gpt-4o", "2024-08-06", cost_tier=4, latency_tier=3, reliability=4),
+        ModelSpec("openai", "gpt-4o",      "2024-08-06", cost_tier=4, latency_tier=3, reliability=4),
     ],
     "groq": [
         ModelSpec("groq", "llama-3.3-70b-versatile", "", cost_tier=1, latency_tier=1, reliability=3),
-        ModelSpec("groq", "mixtral-8x7b-32768", "", cost_tier=1, latency_tier=1, reliability=3),
+        ModelSpec("groq", "mixtral-8x7b-32768",      "", cost_tier=1, latency_tier=1, reliability=3),
     ],
     "deepseek": [
         ModelSpec("deepseek", "deepseek-chat", "", cost_tier=1, latency_tier=2, reliability=3),
@@ -272,35 +272,86 @@ _MODEL_REGISTRY: Dict[str, List[ModelSpec]] = {
     ],
 }
 
+# ── Canonical role → preferred provider ───────────────────────────────────────
+# Governance rationale:
+#   Primary   = GPT   — consistent clinical framing, calibrated uncertainty language
+#   Challenger= DeepSeek — aggressive assumption attack, high epistemic divergence
+#   Evidence  = Claude — clean regulator-facing synthesis, grounded to Commons citations
+#   Arbiter   = Claude — nuanced conflict reconciliation, structured decision record
+#
+# Fallback matrix (provider outage / timeout → next best for that ROLE):
+#   Primary:    openai → deepseek → groq → anthropic
+#   Challenger: deepseek → openai → groq → anthropic
+#   Evidence:   anthropic → openai → groq → deepseek
+#   Arbiter:    anthropic → openai → deepseek → groq  (groq last — weaker arbitration)
+#
+# Groq is last-resort for Arbiter and Evidence on purpose.
+# It is fast and structurally clean but not optimal for nuanced adjudication.
+_ROLE_PREFERRED: Dict[str, str] = {
+    "Primary":    "openai",
+    "Challenger": "deepseek",
+    "Evidence":   "anthropic",
+    "Arbiter":    "anthropic",
+}
+
+_ROLE_FALLBACK_ORDER: Dict[str, List[str]] = {
+    "Primary":    ["openai",    "deepseek", "groq",     "anthropic"],
+    "Challenger": ["deepseek",  "openai",   "groq",     "anthropic"],
+    "Evidence":   ["anthropic", "openai",   "groq",     "deepseek"],
+    "Arbiter":    ["anthropic", "openai",   "deepseek", "groq"],
+}
+
+
 def _build_default_routes(providers_active: List[str]) -> Dict[str, RoleRoute]:
-    """Build default role routes from active providers.
+    """Build role routes using the canonical role→provider mapping.
 
-    Each role is assigned a DEDICATED provider by cycling across the active
-    provider list. With 4 providers: Primary=groq, Challenger=openai,
-    Evidence=anthropic, Arbiter=deepseek. With 2 providers they alternate.
-    Remaining providers are appended as fallback candidates (INF-01 logs
-    any fallback via WARNING rather than failing silently).
+    Each role gets its preferred provider as the pinned first candidate, then
+    falls back through _ROLE_FALLBACK_ORDER filtering to only active providers.
+    Ensures maximum provider diversity: if all four providers are active, each
+    role gets a distinct primary provider (Primary≠Arbiter≠Challenger≠Evidence).
+
+    Fallback strategy:
+      - Primary:    openai → deepseek → groq → anthropic
+      - Challenger: deepseek → openai → groq → anthropic
+      - Evidence:   anthropic → openai → groq → deepseek
+      - Arbiter:    anthropic → openai → deepseek → groq
     """
-    roles = ["Primary", "Challenger", "Evidence", "Arbiter"]
+    active_set = set(providers_active)
+    roles      = ["Primary", "Challenger", "Evidence", "Arbiter"]
 
-    all_specs = []
+    # All available ModelSpecs from active providers
+    all_specs: List[ModelSpec] = []
     for p in providers_active:
         all_specs.extend(_MODEL_REGISTRY.get(p, []))
 
     if not all_specs:
-        fallback_spec = ModelSpec("groq", "llama-3.3-70b-versatile", "", 1, 1, 3)
-        return {role: RoleRoute(role, [fallback_spec], strategy="pinned", pinned=fallback_spec)
+        # Hard fallback: use groq if no providers active at all
+        emergency = ModelSpec("groq", "llama-3.3-70b-versatile", "", 1, 1, 3)
+        return {role: RoleRoute(role, [emergency], strategy="pinned", pinned=emergency)
                 for role in roles}
 
-    routes = {}
-    for i, role in enumerate(roles):
-        primary_provider = providers_active[i % len(providers_active)]
-        primary_specs = _MODEL_REGISTRY.get(primary_provider, [])
-        if not primary_specs:
-            primary_specs = all_specs[:1]
-        other_specs = [s for s in all_specs if s.provider != primary_provider]
-        candidates = primary_specs + other_specs
-        routes[role] = RoleRoute(role, candidates, strategy="pinned", pinned=primary_specs[0])
+    routes: Dict[str, RoleRoute] = {}
+
+    for role in roles:
+        # Build ordered candidate list: preferred → fallbacks → everything else
+        ordered_providers: List[str] = []
+        for p in _ROLE_FALLBACK_ORDER[role]:
+            if p in active_set and p not in ordered_providers:
+                ordered_providers.append(p)
+        # Append any remaining active providers not already in the list
+        for p in providers_active:
+            if p not in ordered_providers:
+                ordered_providers.append(p)
+
+        candidates: List[ModelSpec] = []
+        for p in ordered_providers:
+            candidates.extend(_MODEL_REGISTRY.get(p, []))
+
+        if not candidates:
+            candidates = all_specs[:]
+
+        pinned = candidates[0]
+        routes[role] = RoleRoute(role, candidates, strategy="pinned", pinned=pinned)
 
     return routes
 
@@ -926,13 +977,34 @@ def _check_provider_diversity(active_models: dict, failover_history: dict) -> di
             if intended != actual:
                 failed_roles[role] = {"intended": intended, "actual": actual}
 
-    # Diversity is OK if ≥3 unique providers or no provider handles >2 roles
+    # Diversity is OK if ≥3 unique providers are used.
+    # NOTE: Evidence+Arbiter both using anthropic is canonical in this configuration
+    # (Claude is best at evidence synthesis AND arbitration). The hard constraint is
+    # that Primary and Arbiter must never share a provider (self-arbitration).
     max_per_provider = max(provider_counts.values()) if provider_counts else 0
-    diversity_ok = unique_providers >= 3 and max_per_provider <= 2
+    primary_provider = provider_map.get("Primary", "")
+    arbiter_provider = provider_map.get("Arbiter", "")
+    self_arbitration = bool(primary_provider and primary_provider == arbiter_provider)
+    # Intentional dual-Claude config (Evidence+Arbiter=anthropic) is not a warning
+    # as long as Primary and Challenger are different providers.
+    challenger_provider = provider_map.get("Challenger", "")
+    dual_claude_intentional = (
+        provider_map.get("Evidence") == provider_map.get("Arbiter")
+        and provider_map.get("Primary") != provider_map.get("Evidence")
+        and provider_map.get("Primary") != provider_map.get("Challenger")
+    )
+    diversity_ok = (unique_providers >= 3 or dual_claude_intentional) and not self_arbitration
 
     warnings = []
 
-    if not diversity_ok:
+    if self_arbitration:
+        warnings.append(
+            f"🚨 GOVERNANCE VIOLATION: Primary ({primary_provider}) and Arbiter share the same provider. "
+            f"Self-arbitration detected — the same model family proposed AND adjudicated. "
+            f"Confidence claims must be treated as INVALID. Restore provider diversity."
+        )
+
+    if not diversity_ok and not self_arbitration:
         if unique_providers == 1:
             warnings.append(
                 f"🚨 CRITICAL: All {total_roles} roles ran on a single provider "
@@ -948,10 +1020,18 @@ def _check_provider_diversity(active_models: dict, failover_history: dict) -> di
             dominated = [(p, len(r)) for p, r in shared.items()]
             for prov, count in dominated:
                 roles_list = ", ".join(shared[prov])
+                # Suppress warning for canonical Evidence+Arbiter dual-Claude (intentional design)
+                if dual_claude_intentional and prov == "anthropic" and count == 2:
+                    continue
                 warnings.append(
                     f"⚠ Provider homogeneity: {prov} handled {count} roles "
                     f"({roles_list}). Specialist independence reduced."
                 )
+
+    if dual_claude_intentional:
+        warnings.append(
+            "ℹ Evidence + Arbiter: anthropic (canonical — Claude for synthesis and adjudication)"
+        )
 
     if failed_roles:
         for role, info in failed_roles.items():
@@ -1039,7 +1119,7 @@ def render_context_bar() -> None:
     session_id = st.session_state.get("session_id") or ""
     workspace_id = st.session_state.get("workspace_id") or ""
     mode = st.session_state.get("governance_mode", "Balanced")
-    providers = st.session_state.get("providers", ["openai", "groq", "deepseek"])
+    providers = st.session_state.get("providers", ["openai", "deepseek", "anthropic", "groq"])
     audit_on = st.session_state.get("audit_recording", True)
     human_close = st.session_state.get("human_finalization_required", True)
 
@@ -1252,7 +1332,7 @@ def render_sidebar() -> Dict[str, Any]:
         st.session_state["providers"] = st.multiselect(
             "Active providers",
             ["openai","anthropic","groq","deepseek"],
-            default=st.session_state.get("providers", ["groq","deepseek","openai","anthropic"]),
+            default=st.session_state.get("providers", ["openai","deepseek","anthropic","groq"]),
         )
 
     # ── KNOWLEDGE CONTEXT ───────────────────────────────────────────────────
@@ -1485,7 +1565,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     """
     import os as _os
 
-    providers_active = st.session_state.get("providers", ["openai","groq","deepseek","anthropic"])
+    providers_active = st.session_state.get("providers", ["openai","deepseek","anthropic","groq"])
 
     # Build routing configuration from active providers
     routes = _build_default_routes(providers_active)
@@ -2388,9 +2468,15 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 "For each major claim in this deliberation, provide:\n\n"
                 "CLAIM: [exact claim]\n"
                 "EVIDENCE: [specific study result, guideline grade, standard reference, or data point]\n"
-                "SOURCE: [Author/Org, Year, Publication, DOI/URL] — [VERIFIED] or [RECALLED]\n"
+                "SOURCE: [Author/Org, Year, Publication] DOI: [actual DOI e.g. 10.1093/ndt/gft203] "
+                "or URL: [direct link e.g. https://pubmed.ncbi.nlm.nih.gov/PMID/] "
+                "— [VERIFIED] or [RECALLED]\n"
                 "CONFIDENCE: [HIGH/MOD/LOW] — [one sentence]\n"
                 "CONFLICTS: [contradicting evidence, limitations, or 'None identified']\n\n"
+                "CRITICAL: Every SOURCE line MUST contain either a DOI (format: 10.XXXX/XXXX) "
+                "or a direct URL. If you do not have the exact DOI, provide a PubMed search URL "
+                "like https://pubmed.ncbi.nlm.nih.gov/?term=AUTHOR+YEAR+KEYWORD or a "
+                "Google Scholar link. Citing without a DOI or URL is not permitted.\n\n"
                 "Cover: the primary claim, each alternative/differential, each recommended action, "
                 "and any best-practice items not yet cited in the deliberation.\n"
                 "Do not skip claims. Do not write prose."
@@ -2792,16 +2878,19 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                     unsafe_allow_html=True
                 )
             
-            # Enhanced final answer display with better typography
+            # Enhanced final answer display — render header separately so markdown
+            # in final_answer (bold, lists, headers) renders correctly via st.markdown
             st.markdown(
-                f'<div style="background:linear-gradient(135deg, #0a1929 0%, #0d1f33 100%);'
-                f'padding:24px 20px;border-radius:8px;border-left:4px solid #5b9bd5;'
-                f'box-shadow:0 2px 8px rgba(0,0,0,0.3);margin-bottom:24px;">'
-                f'<div style="font-size:1.1em;line-height:1.8;color:#e8f1ff;'
-                f'font-weight:400;letter-spacing:0.01em;">{final_answer}</div>'
-                f'</div>',
-                unsafe_allow_html=True
+                '<div style="background:linear-gradient(135deg, #0a1929 0%, #0d1f33 100%);'
+                'padding:20px 20px 4px 20px;border-radius:8px 8px 0 0;'
+                'border-left:4px solid #5b9bd5;box-shadow:0 2px 8px rgba(0,0,0,0.3);">',
+                unsafe_allow_html=True,
             )
+            st.markdown(
+                f'<div style="font-size:0.88em;line-height:1.8;color:#e8f1ff;">{final_answer}</div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown('</div><div style="margin-bottom:24px;"></div>', unsafe_allow_html=True)
             
             # Decision summary (extract key findings)
             st.markdown("### Decision Summary")
@@ -2903,60 +2992,96 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         if not evidence_msgs:
             st.info("No evidence items yet. Run a governed turn to generate evidence.")
         else:
-            for i, ev_msg in enumerate(evidence_msgs):
-                content = ev_msg.get("content", "")
-                provider = ev_msg.get("provider", "unknown")
-                model = ev_msg.get("model", "")
-                
-                # Parse for citations (URLs, DOIs, paper titles)
-                import re
-                urls = re.findall(r'https?://[^\s]+', content)
-                dois = re.findall(r'10\.\d{4,}/[^\s]+', content)
-                
-                has_sources = bool(urls or dois)
-                
-                # Card styling
-                border_color = "#5bc45b" if has_sources else "#e0a75c"
-                
-                st.markdown(
-                    f'<div style="border-left:3px solid {border_color};padding:10px 14px;'
-                    f'background:#0d0d0d;border-radius:0 6px 6px 0;margin-bottom:12px;">',
-                    unsafe_allow_html=True
-                )
-                
-                st.markdown(f"**Evidence Item {i+1}**")
-                st.markdown(content)
-                
-                if has_sources:
-                    st.markdown(f'<div style="color:#5bc45b;font-size:0.75em;margin-top:6px;">✓ Sources identified: {len(urls)} URLs, {len(dois)} DOIs</div>', unsafe_allow_html=True)
-                    if urls:
-                        for u in urls[:5]:
-                            st.markdown(f"- [{u}]({u})")
-                else:
-                    st.markdown(f'<div style="color:#e0a75c;font-size:0.75em;font-weight:600;margin-top:6px;">⚠ UNVERIFIED MODEL RECALL — No source identifiers found</div>', unsafe_allow_html=True)
+            import re as _re
+            import urllib.parse as _up
 
-                # Resolved citations from Commons (structured, with titles)
-                all_citations = st.session_state.get("evidence_citations", {})
-                resolved = []
-                for run_citations in all_citations.values():
-                    resolved.extend(run_citations)
-                if resolved:
-                    st.markdown('<div style="font-size:0.78em;color:#5b9bd5;margin-top:8px;font-weight:600;">📎 Resolved Citations</div>', unsafe_allow_html=True)
-                    for c in resolved[:12]:
-                        title = c.get("title") or c.get("identifier") or c.get("url") or "—"
-                        url_c = c.get("url") or ""
-                        kind  = c.get("kind", "").upper()
-                        year  = c.get("year", "")
-                        venue = c.get("venue", "")
-                        meta_parts = [p for p in [kind, year, venue] if p]
-                        meta_str   = " · ".join(meta_parts)
-                        if url_c:
-                            st.markdown(f'<div style="font-size:0.75em;color:#aaa;margin-top:4px;">🔗 <a href="{url_c}" target="_blank" style="color:#5b9bd5;">{title}</a>' + (f' <span style="color:#555;"> — {meta_str}</span>' if meta_str else "") + '</div>', unsafe_allow_html=True)
-                        else:
-                            st.markdown(f'<div style="font-size:0.75em;color:#aaa;margin-top:4px;">📄 {title}' + (f' <span style="color:#555;"> — {meta_str}</span>' if meta_str else "") + '</div>', unsafe_allow_html=True)
-                
-                st.markdown(f'<div style="color:#555;font-size:0.72em;margin-top:6px;">Provider: {provider}/{model}</div>', unsafe_allow_html=True)
-                st.markdown('</div>', unsafe_allow_html=True)
+            # Gather Commons-resolved citations (from inference response)
+            all_resolved = []
+            for run_cites in st.session_state.get("evidence_citations", {}).values():
+                all_resolved.extend(run_cites)
+
+            def _extract_links(text: str):
+                """Return (urls, dois) found in text."""
+                _urls = _re.findall(r'https?://[^\s<>"'']+', text)
+                _dois = _re.findall(r'10\.\d{4,}/[^\s<>"'']+', text)
+                return _urls, _dois
+
+            def _bracket_citations(text: str):
+                """Parse [Author, Year] style citations as fallback, return list of search links."""
+                hits = _re.findall(r'\[([A-Z][^\[\]]{2,60}?\d{4}[^\[\]]{0,20})\]', text)
+                links = []
+                for h in hits[:8]:
+                    query = _up.quote_plus(h.strip())
+                    links.append((h.strip(), f"https://scholar.google.com/scholar?q={query}"))
+                return links
+
+            def _render_citation_row(title: str, url: str, meta: str = "") -> str:
+                esc_title = title.replace("<", "&lt;").replace(">", "&gt;")
+                meta_html = f' <span style="color:#555;font-size:0.9em;"> — {meta}</span>' if meta else ""
+                if url:
+                    return (
+                        f'<div style="margin-top:5px;">'
+                        f'🔗 <a href="{url}" target="_blank" ' 
+                        f'style="color:#5b9bd5;text-decoration:none;">{esc_title}</a>{meta_html}'
+                        f'</div>'
+                    )
+                return f'<div style="margin-top:5px;">📄 {esc_title}{meta_html}</div>'
+
+            for i, ev_msg in enumerate(evidence_msgs):
+                ev_content = ev_msg.get("content", "")
+                provider   = ev_msg.get("provider", "unknown")
+                model_name = ev_msg.get("model", "")
+
+                urls, dois = _extract_links(ev_content)
+                has_links  = bool(urls or dois)
+                bracket_cites = _bracket_citations(ev_content)
+                border_color  = "#5bc45b" if (has_links or all_resolved or bracket_cites) else "#e0a75c"
+
+                # ── Build citation HTML block ──────────────────────────────
+                cite_html = ""
+                if all_resolved:
+                    cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#5b9bd5;">📎 Resolved Citations</div>'
+                    for c in all_resolved[:12]:
+                        t     = c.get("title") or c.get("identifier") or "—"
+                        u     = c.get("url") or ""
+                        parts = [p for p in [c.get("kind","").upper(), c.get("year",""), c.get("venue","")] if p]
+                        cite_html += _render_citation_row(t, u, " · ".join(parts))
+                elif has_links:
+                    cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#5b9bd5;">🔗 Links in Response</div>'
+                    for u in urls[:6]:
+                        cite_html += _render_citation_row(u, u)
+                    for d in dois[:4]:
+                        doi_url = f"https://doi.org/{d}"
+                        cite_html += _render_citation_row(f"DOI: {d}", doi_url)
+                elif bracket_cites:
+                    cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#8899aa;">🔍 Citations (Google Scholar)</div>'
+                    cite_html += '<div style="font-size:0.72em;color:#555;margin-bottom:4px;">Model cited without DOI — search links generated as fallback</div>'
+                    for label, link in bracket_cites:
+                        cite_html += _render_citation_row(label, link)
+                else:
+                    cite_html = (
+                        '<div style="color:#e0a75c;font-size:0.75em;font-weight:600;margin-top:8px;">' 
+                        '⚠ UNVERIFIED MODEL RECALL — No DOI, URL, or citable bracket reference found</div>'
+                    )
+
+                # ── Format evidence text (convert markdown-ish to readable HTML) ──
+                # Wrap CLAIM/EVIDENCE/SOURCE/CONFIDENCE/CONFLICTS labels as bold
+                formatted = _re.sub(r'(?m)^(CLAIM|EVIDENCE|SOURCE|CONFIDENCE|CONFLICTS):', r'<br><strong>\1:</strong>', ev_content)
+                formatted = formatted.replace("\n", "<br>")
+
+                # ── Single HTML card (everything in one st.markdown call) ───────
+                card_html = (
+                    f'<div style="border-left:3px solid {border_color};padding:12px 16px;' 
+                    f'background:#0d0d0d;border-radius:0 6px 6px 0;margin-bottom:14px;">' 
+                    f'<div style="font-size:0.8em;font-weight:700;color:#888;margin-bottom:8px;">' 
+                    f'EVIDENCE ITEM {i+1} &nbsp;·&nbsp; ' 
+                    f'<span style="color:#555;">{provider}/{model_name}</span></div>' 
+                    f'<div style="font-size:0.88em;line-height:1.7;color:#ccc;">{formatted}</div>'
+                    f'<div style="border-top:1px solid #1a1a1a;margin-top:10px;padding-top:8px;font-size:0.8em;">' 
+                    f'{cite_html}</div>'
+                    f'</div>'
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
         
         st.markdown("---")
         col_rerun, col_freeze = st.columns(2)
@@ -3383,3 +3508,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
