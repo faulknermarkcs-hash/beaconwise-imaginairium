@@ -549,9 +549,38 @@ def _call_with_governed_inference(
             if spec.provider.lower() == primary_provider.lower():
                 tried.append(f"{spec.display_name()}:BLOCKED(self-arbitration)")
                 continue
+
+# Skip providers currently disabled by circuit breaker
+if _is_disabled(spec.provider.lower()):
+    tried.append(f"{spec.display_name()}:SKIP(disabled)")
+    continue
+
         # Per-provider timeouts: DeepSeek and Anthropic need more runway than Groq.
         # latency_tier: 1=fastest(groq) → 15s, 2→30s, 3→45s, 4→60s, 5→90s
-        _TIMEOUT_BY_LATENCY = {1: 15.0, 2: 30.0, 3: 45.0, 4: 60.0, 5: 90.0}
+        
+# ── Provider health / circuit breaker (UI-side, provider-agnostic) ─────
+# This prevents repeated long waits on providers that are currently failing.
+health = state.setdefault("provider_health", {})  # provider -> {fails:int, disabled_until:float}
+now_ts = time.time()
+
+def _is_disabled(provider: str) -> bool:
+    rec = health.get(provider) or {}
+    until = float(rec.get("disabled_until", 0.0) or 0.0)
+    return until > now_ts
+
+def _mark_success(provider: str):
+    rec = health.setdefault(provider, {"fails": 0, "disabled_until": 0.0})
+    rec["fails"] = 0
+    rec["disabled_until"] = 0.0
+
+def _mark_failure(provider: str):
+    rec = health.setdefault(provider, {"fails": 0, "disabled_until": 0.0})
+    rec["fails"] = int(rec.get("fails", 0) or 0) + 1
+    # Trip after 2 consecutive failures; disable for 5 minutes.
+    if rec["fails"] >= 2:
+        rec["disabled_until"] = now_ts + 300.0
+
+_TIMEOUT_BY_LATENCY = {1: 10.0, 2: 18.0, 3: 25.0, 4: 35.0, 5: 45.0}
         call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
         # Evidence role: request citation resolution from Commons.
@@ -579,11 +608,13 @@ def _call_with_governed_inference(
                 "diversity_flag":    result.get("diversity_flag", False),
                 "citations":         result.get("citations", []),  # Evidence role
             }
+            _mark_success(spec.provider.lower())
             return result["response"], spec, tried, epack_meta
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = f"{type(e).__name__}: {repr(e)}"
             import logging as _logging
+            _mark_failure(spec.provider.lower())
             _logging.getLogger(__name__).warning(
                 "INF-01 provider fallback: role=%s provider=%s model=%s err_type=%s err=%s",
                 role_route.role, spec.provider, spec.model, type(e).__name__, repr(e)[:200]
