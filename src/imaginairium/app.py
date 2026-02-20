@@ -607,7 +607,7 @@ def _call_with_governed_inference(
                 "citations":         result.get("citations", []),  # Evidence role
             }
             _mark_success(spec.provider.lower())
-            return (result.get("text") or result.get("response") or ""), spec, tried, epack_meta, spec, tried, epack_meta
+            return (result.get("text") or result.get("response") or ""), spec, tried, epack_meta
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = f"{type(e).__name__}: {repr(e)}"
