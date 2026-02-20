@@ -164,16 +164,16 @@ def _render_telemetry_bar(tel: Dict[str, Any]) -> None:
 
     with col1:
         st.markdown(
-            _gauge("Primary↔Challenger Divergence", div, div_color, "%") +
-            _gauge("Arbiter Consensus", cons, cons_color, "%"),
+            _gauge("Challenger Opposition Signal ⓘ", div, div_color, "%") +
+            _gauge("Arbiter Decisiveness Signal ⓘ", cons, cons_color, "%"),
             unsafe_allow_html=True,
         )
 
     with col2:
         st.markdown(
-            _gauge("Reasoning Entropy", ent_pct, "#5b9bd5", "%") +
+            _gauge("Lexical Diversity (4 roles) ⓘ", ent_pct, "#5b9bd5", "%") +
             f'<div style="font-size:0.78em;color:#aaa;margin-top:4px;">'
-            f'Evidence: <span style="color:#5bc45b;">{ev_tags["HIGH"]}×HIGH</span> · '
+            f'Evidence tags: <span style="color:#5bc45b;">{ev_tags["HIGH"]}×HIGH</span> · '
             f'<span style="color:#f0a500;">{ev_tags["MOD"]}×MOD</span> · '
             f'<span style="color:#e05c5c;">{ev_tags["LOW"]}×LOW</span></div>',
             unsafe_allow_html=True,
@@ -181,7 +181,7 @@ def _render_telemetry_bar(tel: Dict[str, Any]) -> None:
 
     with col3:
         st.markdown(
-            f'<div style="font-size:0.78em;color:#aaa;margin-bottom:6px;">Arbiter Confidence</div>'            f'<div style="font-size:1.6em;font-weight:800;color:{conf_color};margin-bottom:4px;">{conf_label}</div>'            f'<div style="font-size:0.75em;color:#555;">'
+            f'<div style="font-size:0.78em;color:#aaa;margin-bottom:6px;">Arbiter Self-Reported ⓘ</div>'            f'<div style="font-size:1.6em;font-weight:800;color:{conf_color};margin-bottom:4px;">{conf_label}</div>'            f'<div style="font-size:0.75em;color:#555;">'
             f'✓ {cite_tags["VERIFIED"]} verified · ⚡ {cite_tags["RECALLED"]} recalled</div>',
             unsafe_allow_html=True,
         )
@@ -459,6 +459,14 @@ def _call_with_governed_inference(
             if spec.provider.lower() == primary_provider.lower():
                 tried.append(f"{spec.display_name()}:BLOCKED(self-arbitration)")
                 continue
+        # Per-provider timeouts: DeepSeek and Anthropic need more runway than Groq.
+        # latency_tier: 1=fastest(groq) → 15s, 2→30s, 3→45s, 4→60s, 5→90s
+        _TIMEOUT_BY_LATENCY = {1: 15.0, 2: 30.0, 3: 45.0, 4: 60.0, 5: 90.0}
+        call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
+
+        # Evidence role: request citation resolution from Commons.
+        is_evidence = role_route.role == "Evidence"
+
         try:
             result = client.infer(
                 session_id=session_id,
@@ -467,6 +475,9 @@ def _call_with_governed_inference(
                 system=system,
                 provider=spec.provider,
                 model=spec.model,
+                timeout_s=call_timeout,
+                resolve_citations=is_evidence,
+                citation_max=12,
             )
             tried.append(f"{spec.display_name()}:ok")
             # Build epack_meta from Commons response — empty defaults if Commons
@@ -476,6 +487,7 @@ def _call_with_governed_inference(
                 "epack_head":        result.get("epack_head"),
                 "validator_results": result.get("validator_results", []),
                 "diversity_flag":    result.get("diversity_flag", False),
+                "citations":         result.get("citations", []),  # Evidence role
             }
             return result["response"], spec, tried, epack_meta
         except Exception as e:
@@ -2535,6 +2547,12 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             msg_id = epack_meta.get("epack_block_id") or epack_meta.get("epack_head")
             if msg_id:
                 st.session_state.setdefault("current_run_message_ids", set()).add(msg_id)
+            # Persist citations returned by Commons for Evidence role
+            if role_name == "Evidence" and epack_meta.get("citations"):
+                st.session_state.setdefault("evidence_citations", {})
+                # Key by session_id + ordinal so multiple Evidence calls accumulate
+                run_idx = len(st.session_state["evidence_citations"])
+                st.session_state["evidence_citations"][run_idx] = epack_meta["citations"]
 
         def _call(role_name: str, context: str, committed: Dict[str, str]):
             route = routes[role_name]
@@ -2912,9 +2930,30 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                 if has_sources:
                     st.markdown(f'<div style="color:#5bc45b;font-size:0.75em;margin-top:6px;">✓ Sources identified: {len(urls)} URLs, {len(dois)} DOIs</div>', unsafe_allow_html=True)
                     if urls:
-                        st.caption(f"URLs: {', '.join(urls[:3])}")
+                        for u in urls[:5]:
+                            st.markdown(f"- [{u}]({u})")
                 else:
                     st.markdown(f'<div style="color:#e0a75c;font-size:0.75em;font-weight:600;margin-top:6px;">⚠ UNVERIFIED MODEL RECALL — No source identifiers found</div>', unsafe_allow_html=True)
+
+                # Resolved citations from Commons (structured, with titles)
+                all_citations = st.session_state.get("evidence_citations", {})
+                resolved = []
+                for run_citations in all_citations.values():
+                    resolved.extend(run_citations)
+                if resolved:
+                    st.markdown('<div style="font-size:0.78em;color:#5b9bd5;margin-top:8px;font-weight:600;">📎 Resolved Citations</div>', unsafe_allow_html=True)
+                    for c in resolved[:12]:
+                        title = c.get("title") or c.get("identifier") or c.get("url") or "—"
+                        url_c = c.get("url") or ""
+                        kind  = c.get("kind", "").upper()
+                        year  = c.get("year", "")
+                        venue = c.get("venue", "")
+                        meta_parts = [p for p in [kind, year, venue] if p]
+                        meta_str   = " · ".join(meta_parts)
+                        if url_c:
+                            st.markdown(f'<div style="font-size:0.75em;color:#aaa;margin-top:4px;">🔗 <a href="{url_c}" target="_blank" style="color:#5b9bd5;">{title}</a>' + (f' <span style="color:#555;"> — {meta_str}</span>' if meta_str else "") + '</div>', unsafe_allow_html=True)
+                        else:
+                            st.markdown(f'<div style="font-size:0.75em;color:#aaa;margin-top:4px;">📄 {title}' + (f' <span style="color:#555;"> — {meta_str}</span>' if meta_str else "") + '</div>', unsafe_allow_html=True)
                 
                 st.markdown(f'<div style="color:#555;font-size:0.72em;margin-top:6px;">Provider: {provider}/{model}</div>', unsafe_allow_html=True)
                 st.markdown('</div>', unsafe_allow_html=True)
