@@ -19,6 +19,44 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from imaginairium.role_utils import normalize_messages, select_by_role, latest_by_role
 
+# ── Timestamp parsing (robust run filtering) ──────────────────────────────────
+def _parse_ts(val: Any) -> Optional[float]:
+    """Return unix seconds from ISO8601 or epoch seconds/ms; None if unknown."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        # heuristics: ms vs s
+        return float(val) / 1000.0 if float(val) > 1e12 else float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    # epoch in string
+    if s.isdigit():
+        f = float(s)
+        return f / 1000.0 if f > 1e12 else f
+    # ISO normalize Z
+    try:
+        if s.endswith("Z"):
+            s2 = s[:-1] + "+00:00"
+        else:
+            s2 = s
+        from datetime import datetime
+        dt = datetime.fromisoformat(s2)
+        if dt.tzinfo is None:
+            # assume UTC
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+def _ts_ge(a: Any, b: Any) -> bool:
+    pa = _parse_ts(a)
+    pb = _parse_ts(b)
+    if pa is None or pb is None:
+        # fall back to lex compare as last resort
+        return str(a or "") >= str(b or "")
+    return pa >= pb
+
 # ── Disagreement Telemetry Engine ─────────────────────────────────────────────
 
 def _compute_telemetry(role_responses: Dict[str, str]) -> Dict[str, Any]:
@@ -544,11 +582,11 @@ def _call_with_governed_inference(
             return result["response"], spec, tried, epack_meta
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
-            last_error = str(e)
+            last_error = f"{type(e).__name__}: {repr(e)}"
             import logging as _logging
             _logging.getLogger(__name__).warning(
-                "INF-01 provider fallback: role=%s provider=%s model=%s error=%s",
-                role_route.role, spec.provider, spec.model, str(e)[:200]
+                "INF-01 provider fallback: role=%s provider=%s model=%s err_type=%s err=%s",
+                role_route.role, spec.provider, spec.model, type(e).__name__, repr(e)[:200]
             )
             continue
 
@@ -1540,10 +1578,7 @@ def render_session_controls(client: CommonsClient) -> None:
         if current_sid:
             try:
                 msgs = client.list_session_messages(session_id=current_sid)
-                st.session_state["messages"] = normalize_messages(
-                    (msgs.get("messages") or msgs.get("items") or msgs) 
-                    if isinstance(msgs, dict) else msgs
-                )
+                st.session_state["messages"] = normalize_messages(msgs)
                 st.success("✓ Messages reloaded")
                 st.rerun()  # Reload page to populate all tabs
             except Exception as e:
@@ -2781,7 +2816,7 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Reload stored messages from Commons
     try:
         msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = normalize_messages(msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
+        st.session_state["messages"] = (msgs.get("messages") or msgs.get("items") or msgs) if isinstance(msgs, dict) else msgs
     except Exception:
         pass
     
@@ -2828,10 +2863,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     if sid and "messages" not in st.session_state:
         try:
             msgs = client.list_session_messages(session_id=sid)
-            st.session_state["messages"] = normalize_messages(
-                (msgs.get("messages") or msgs.get("items") or msgs) 
-                if isinstance(msgs, dict) else msgs
-            )
+            st.session_state["messages"] = normalize_messages(msgs)
         except Exception:
             pass  # Session might not exist yet
 
@@ -2856,14 +2888,8 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         msgs = st.session_state.get("messages", [])
         
         # Extract Arbiter's final verdict (or Primary if no Arbiter)
-        arbiter_msg = None
-        primary_msg = None
-        for m in reversed(msgs):
-            if m.get("role") == "Arbiter" and not arbiter_msg:
-                arbiter_msg = m
-            if m.get("role") == "Primary" and not primary_msg:
-                primary_msg = m
-        
+        arbiter_msg = latest_by_role(msgs, "Arbiter", "Decision", "Final", "Judge", "Verdict")
+        primary_msg = latest_by_role(msgs, "Primary", "Lead", "Main")
         final_answer = (arbiter_msg or primary_msg or {}).get("content", "")
         
         if not final_answer:
@@ -2905,7 +2931,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             if challenger_msgs:
                 findings.append(f"**Challenge raised:** {challenger_msgs[-1].get('content', '')[:120]}...")
             
-            evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
+            evidence_msgs = select_by_role(msgs, "Evidence", "Sources", "Citations", "Grounding")
             if evidence_msgs:
                 findings.append(f"**Evidence provided:** {evidence_msgs[-1].get('content', '')[:120]}...")
             
@@ -3141,10 +3167,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
 
         if all_msgs and run_start:
             # Filter to messages from current deliberation run onwards
-            msgs = [
-                m for m in all_msgs
-                if (m.get("created_at") or "0") >= run_start
-            ]
+            msgs = [m for m in all_msgs if _ts_ge(m.get("created_at") or m.get("ts") or m.get("createdAt") or 0, run_start)]
             if len(msgs) < len(all_msgs):
                 showing_filtered = True
         else:
