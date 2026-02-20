@@ -577,26 +577,26 @@ def _mark_failure(provider: str):
     rec = health.setdefault(provider, {"fails": 0, "disabled_until": 0.0})
     rec["fails"] = int(rec.get("fails", 0) or 0) + 1
     # Trip after 2 consecutive failures; disable for 5 minutes.
+  
     if rec["fails"] >= 2:
-        rec["disabled_until"] = now_ts + 300.0
+    rec["disabled_until"] = now_ts + 300.0
 
 _TIMEOUT_BY_LATENCY = {1: 10.0, 2: 18.0, 3: 25.0, 4: 35.0, 5: 45.0}
-    call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
+call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
-        # Evidence role: request citation resolution from Commons.
-        is_evidence = role_route.role == "Evidence"
+is_evidence = role_route.role == "Evidence"
 
-        try:
-            result = client.infer(
-                session_id=session_id,
-                role=role_route.role,
-                prompt=user_msg,
-                system=system,
-                provider=spec.provider,
-                model=spec.model,
-                timeout_s=call_timeout,
-                resolve_citations=is_evidence,
-                citation_max=12,
+try:
+    result = client.infer(
+        session_id=session_id,
+        role=role_route.role,
+        prompt=user_msg,
+        system=system,
+        provider=spec.provider,
+        model=spec.model,
+        timeout_s=call_timeout,
+        resolve_citations=is_evidence,
+        citation_max=12,
             )
             tried.append(f"{spec.display_name()}:ok")
             # Build epack_meta from Commons response — empty defaults if Commons
