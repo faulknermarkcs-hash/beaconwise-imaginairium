@@ -581,7 +581,7 @@ def _mark_failure(provider: str):
         rec["disabled_until"] = now_ts + 300.0
 
 _TIMEOUT_BY_LATENCY = {1: 10.0, 2: 18.0, 3: 25.0, 4: 35.0, 5: 45.0}
-        call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
+    call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
         # Evidence role: request citation resolution from Commons.
         is_evidence = role_route.role == "Evidence"
