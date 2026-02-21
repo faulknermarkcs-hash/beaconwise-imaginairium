@@ -47,7 +47,6 @@ class CommonsClient:
         headers = {"Authorization": f"Bearer {self.bearer_token}"} if self.bearer_token else {}
         timeout = httpx.Timeout(self.timeout_s)
 
-        # IMPORTANT: follow_redirects avoids 307 issues even if backend toggles slash behavior
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             resp = await client.request(method, url, headers=headers, json=json_body, params=params)
 
@@ -82,26 +81,40 @@ class CommonsClient:
     # ------------------------------------------------------------------
 
     def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
-        """
-        Brick 5-compatible session creation.
-
-        UI calls:
-            client.start_session(space_id=ws, title=title)
-
-        Commons expects:
-            POST /sessions/   (note trailing slash)
-            {
-                "workspace_id": "...",
-                "title": "..."
-            }
-        """
         body = {
             "workspace_id": space_id,
             "title": title,
         }
         return self.post("/sessions/", body)
 
-    def post_message(self, session_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def post_message(
+        self,
+        session_id: str,
+        body: Optional[Dict[str, Any]] = None,
+        *,
+        content: Optional[str] = None,
+        role: str = "Contributor",
+        provider: str = "human",
+        model: str = "unknown",
+        message_type: str = "comment",
+        citations: Optional[List[Dict[str, Any]]] = None,
+        reply_to: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Supports both:
+          - post_message(session_id, body={...})
+          - post_message(session_id, content="...", role="...", provider="...", message_type="...")
+        """
+        if body is None:
+            body = {
+                "content": content or "",
+                "role": role,
+                "provider": provider,
+                "model": model,
+                "message_type": message_type,
+                "citations": citations or [],
+                "reply_to": reply_to or [],
+            }
         return self.post(f"/sessions/{session_id}/messages", body)
 
     def list_session_messages(self, session_id: str) -> List[Dict[str, Any]]:
@@ -112,14 +125,12 @@ class CommonsClient:
     # ------------------------------------------------------------------
 
     def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
-        # supports either /audit/chain or /audit/export/chain depending on backend version
         try:
             return self.get(f"/audit/chain/{session_id}")
         except CommonsError:
             return self.get(f"/audit/export/chain/{session_id}")
 
     def audit_replay_verify(self, session_id: str) -> Dict[str, Any]:
-        # supports either /audit/replay or /audit/export/replay depending on backend version
         try:
             return self.get(f"/audit/replay/{session_id}")
         except CommonsError:
@@ -129,7 +140,6 @@ class CommonsClient:
         return self.get(f"/audit/export/trace/{session_id}")
 
     def audit_export_keys(self) -> Dict[str, Any]:
-        # supports either /audit/keys or /audit/export/keys
         try:
             return self.get("/audit/keys")
         except CommonsError:
