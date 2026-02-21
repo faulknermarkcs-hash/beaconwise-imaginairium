@@ -345,4 +345,3 @@ class CommonsClient:
             return self.get(f"/tecl/events/{epack_id}", params={"limit": limit})
         except CommonsError:
             return {"events": []}
-
