@@ -578,7 +578,7 @@ def _call_with_governed_inference(
                 continue
         # Per-provider timeouts: DeepSeek and Anthropic need more runway than Groq.
         # latency_tier: 1=fastest(groq) → 15s, 2→30s, 3→45s, 4→60s, 5→90s
-        _TIMEOUT_BY_LATENCY = {1: 8.0, 2: 12.0, 3: 16.0, 4: 20.0, 5: 25.0}
+        _TIMEOUT_BY_LATENCY = {1: 45.0, 2: 60.0, 3: 75.0, 4: 90.0, 5: 120.0}
         call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
         # Evidence role: request citation resolution from Commons.
@@ -611,6 +611,8 @@ def _call_with_governed_inference(
         except Exception as e:
             tried.append(f"{spec.display_name()}:fail")
             last_error = f"{type(e).__name__}: {repr(e)}"
+            _mark_failure(spec.provider.lower())
+            failed_this_run.add(spec.provider.lower())
             import logging as _logging
             _logging.getLogger(__name__).warning(
                 "INF-01 provider fallback: role=%s provider=%s model=%s err_type=%s err=%s",
@@ -3599,5 +3601,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
