@@ -3484,20 +3484,47 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             if not sid:
                 st.info("No active session.")
             else:
-                if st.button("🔁 Verify replay integrity", key="bw_replay_verify"):
-                    try:
-                        # Commons only writes EPACK blocks when a checkpoint is published.
-                        # Without this, replay verification will always return 0 blocks.
-                        try:
-                            pub = client.checkpoint_publish(sid, note="ui_verify_replay")
-                            st.session_state["_last_checkpoint_publish"] = pub
-                        except Exception as e:
-                            st.session_state["_last_checkpoint_publish"] = {"ok": False, "error": str(e)}
+                st.caption(f"Session ID: `{sid}`")
 
+                col_a, col_b = st.columns([1, 1])
+                with col_a:
+                    verify_clicked = st.button("🔁 Verify replay integrity", key="bw_replay_verify")
+                with col_b:
+                    selftest_clicked = st.button("🧪 Run audit pipeline self-test", key="bw_audit_selftest")
+
+                def _publish_then_verify() -> None:
+                    # 1) Publish checkpoint (this is what writes EPACK blocks in Commons)
+                    try:
+                        pub = client.checkpoint_publish(sid, note="ui_verify_replay")
+                        st.session_state["_last_checkpoint_publish"] = pub
+                    except Exception as e:
+                        st.session_state["_last_checkpoint_publish"] = {"ok": False, "error": str(e)}
+
+                    # 2) Poll chain export until blocks appear (avoids race → 0 blocks)
+                    chain = None
+                    for _ in range(10):
+                        try:
+                            chain = client.audit_export_chain(sid)
+                            if int(chain.get("block_count") or 0) > 0:
+                                break
+                        except Exception as e:
+                            chain = {"ok": False, "error": str(e)}
+                        time.sleep(0.25)
+                    st.session_state["_last_chain_export"] = chain
+
+                    # 3) Replay verify (server-side recompute)
+                    try:
                         rep = client.audit_replay_verify(sid)
                         st.session_state["_last_replay_verify"] = rep
                     except Exception as e:
                         st.session_state["_last_replay_verify"] = {"ok": False, "error": str(e)}
+
+                if verify_clicked:
+                    _publish_then_verify()
+
+                if selftest_clicked:
+                    # Self-test runs the same pipeline but also shows the chain and replay outputs explicitly.
+                    _publish_then_verify()
 
                 pub = st.session_state.get("_last_checkpoint_publish")
                 if pub:
@@ -3508,17 +3535,33 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                         if pub.get("error"):
                             st.write(pub.get("error"))
 
+                chain = st.session_state.get("_last_chain_export")
+                if chain:
+                    bc = int(chain.get("block_count") or 0) if isinstance(chain, dict) else 0
+                    src = (chain.get("source") if isinstance(chain, dict) else None) or "unknown"
+                    if bc > 0:
+                        st.success(f"Chain export: {bc} block(s) (source: {src}).")
+                        blocks = chain.get("blocks") if isinstance(chain, dict) else None
+                        if isinstance(blocks, list) and blocks:
+                            last = blocks[-1] if isinstance(blocks[-1], dict) else {}
+                            st.caption(f"Latest block hash: `{(last.get('block_hash') or '')[:24]}...`")
+                    else:
+                        st.error(f"Chain export returned 0 blocks (source: {src}).")
+                        if isinstance(chain, dict) and chain.get("error"):
+                            st.write(chain.get("error"))
+
                 rep = st.session_state.get("_last_replay_verify")
                 if rep:
                     if rep.get("ok"):
-                        st.success(f"PASS — blocks verified: {rep.get('total_blocks')}")
+                        st.success(f"Replay verification PASS — blocks verified: {rep.get('total_blocks')}")
                     else:
-                        st.error("FAIL")
+                        # This is the exact symptom you keep hitting
+                        st.error(f"Replay verification FAILED ({rep.get('total_blocks', 0)} blocks)")
                     if rep.get("error"):
                         st.write(rep.get("error"))
                     if isinstance(rep.get("results"), list):
                         st.dataframe(rep.get("results"), use_container_width=True)
-    
+
         st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
     
         # Line 3: Active Model Stack
