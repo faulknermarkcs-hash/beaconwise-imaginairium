@@ -85,8 +85,8 @@ class CommonsClient:
         httpx_timeout: Optional[float] = None,
     ):
         """POST to *path*. Returns parsed JSON dict, or raw bytes if raw=True.
-        httpx_timeout overrides self.timeout_s for this call only — use for
-        inference calls where provider latency > default client timeout.
+        httpx_timeout overrides self.timeout_s — use for inference calls where
+        the provider response time exceeds the default client timeout.
         """
         url     = f"{self.base_url}{path}"
         headers = {"Authorization": f"Bearer {self.api_token}"}
@@ -95,8 +95,8 @@ class CommonsClient:
         backoff   = 0.35
         last_exc: Optional[Exception] = None
 
-        effective_timeout = httpx_timeout if httpx_timeout is not None else self.timeout_s
-        async with httpx.AsyncClient(timeout=effective_timeout) as client:
+        _eff_timeout = httpx_timeout if httpx_timeout is not None else self.timeout_s
+        async with httpx.AsyncClient(timeout=_eff_timeout) as client:
             for attempt in range(retries + 1):
                 try:
                     r = await client.post(url, headers=headers, json=payload)
@@ -114,8 +114,15 @@ class CommonsClient:
                     raise
                 except Exception as exc:
                     last_exc = exc
+                    # Give meaningful names to opaque httpx exceptions
+                    exc_type = type(exc).__name__
+                    exc_msg  = str(exc) or exc_type
+                    if "Timeout" in exc_type or "timeout" in exc_type.lower():
+                        exc_msg = f"{exc_type} waiting for Commons response on {path}"
+                    elif "Connect" in exc_type:
+                        exc_msg = f"Cannot connect to Commons at {self.base_url}{path}: {exc_msg}"
                     if attempt >= retries:
-                        raise CommonsError(str(exc)) from exc
+                        raise CommonsError(exc_msg) from exc
                     await asyncio.sleep(backoff + random.random() * 0.15)
                     backoff *= 1.7
 
@@ -244,12 +251,11 @@ class CommonsClient:
         if timeout_s is not None:
             payload["timeout_s"] = timeout_s
 
-        # httpx must wait longer than the provider timeout or it cuts the connection
-        # before Commons can relay the provider's response.
-        # Formula: provider_timeout + 20s overhead for Commons processing + network
-        _provider_t = timeout_s if timeout_s is not None else 60.0
-        _httpx_t    = _provider_t + 20.0
-        result = self.post(f"/sessions/{session_id}/inference", payload, httpx_timeout=_httpx_t)
+        # httpx connection must outlive the provider call inside Commons
+        # Formula: provider_timeout + 15s for Commons processing + network round-trip
+        _prov_t  = timeout_s if timeout_s is not None else 60.0
+        _http_t  = _prov_t + 15.0
+        result = self.post(f"/sessions/{session_id}/inference", payload, httpx_timeout=_http_t)
         # Normalise: app.py reads result["response"], inference route returns "text"
         if "response" not in result and "text" in result:
             result["response"] = result["text"]
