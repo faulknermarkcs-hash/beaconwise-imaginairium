@@ -1,6 +1,6 @@
 """
 imaginairium/api_client.py — Async HTTP client for Commons API
-Brick 5 compatible + adds infer() required by ImaginAIrium runtime.
+Brick 5 compatible + correct inference endpoint wiring for Commons.
 """
 
 from __future__ import annotations
@@ -118,27 +118,25 @@ class CommonsClient:
 
     def infer(self, **kwargs) -> Dict[str, Any]:
         """
-        Generic inference call into Commons.
+        Calls Commons governed inference.
 
-        The Streamlit app’s provider wrappers call `client.infer(...)`.
-        Different Commons builds have used different paths; we try a small set.
+        ✅ Commons route (confirmed from your repo):
+            POST /sessions/{session_id}/inference
 
-        Accepts arbitrary kwargs and forwards a normalized body.
+        We also keep a small fallback list for older deployments.
         """
-        # Normalize common parameter names the UI/orchestrator tends to send
         session_id = kwargs.get("session_id") or kwargs.get("sid") or kwargs.get("session") or ""
         role = kwargs.get("role") or kwargs.get("panel_role") or "Primary"
         prompt = kwargs.get("prompt") or kwargs.get("user_text") or kwargs.get("query") or kwargs.get("text") or ""
-        provider = kwargs.get("provider") or kwargs.get("provider_id")
+        provider = kwargs.get("provider") or kwargs.get("provider_id") or kwargs.get("vendor")
         model = kwargs.get("model") or kwargs.get("model_id")
         temperature = kwargs.get("temperature", 0.0)
         max_tokens = kwargs.get("max_tokens") or kwargs.get("max_output_tokens") or kwargs.get("tokens")
         resolve_citations = kwargs.get("resolve_citations")
         citation_max = kwargs.get("citation_max")
+        timeout_s = kwargs.get("timeout_s") or kwargs.get("timeout")
 
         body: Dict[str, Any] = {
-            # keep session_id optional (some Commons endpoints are session-scoped, some are not)
-            "session_id": session_id,
             "role": role,
             "prompt": prompt,
             "provider": provider,
@@ -146,30 +144,36 @@ class CommonsClient:
             "temperature": temperature,
         }
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            body["max_tokens"] = int(max_tokens)
         if resolve_citations is not None:
             body["resolve_citations"] = bool(resolve_citations)
         if citation_max is not None:
             body["citation_max"] = int(citation_max)
+        if timeout_s is not None:
+            body["timeout_s"] = float(timeout_s)
 
-        # Preserve any extra args without breaking server-side schema (Commons typically ignores unknown keys)
+        # Keep any extra args (Commons typically ignores unknown keys; safer than breaking UI callers)
         for k, v in kwargs.items():
-            if k not in body and k not in ("sid", "session", "user_text", "query", "text", "panel_role", "provider_id", "model_id"):
+            if k not in body and k not in (
+                "sid", "session", "user_text", "query", "text",
+                "panel_role", "provider_id", "model_id", "vendor",
+            ):
                 body[k] = v
 
-        # Try a few likely endpoints; first that works wins.
         candidates: List[Tuple[str, Dict[str, Any]]] = []
 
-        # session-scoped first
+        # ✅ Correct current Commons endpoint (PRIMARY)
+        if session_id:
+            candidates.append((f"/sessions/{session_id}/inference", body))
+            candidates.append((f"/sessions/{session_id}/inference/", body))
+
+        # Fallbacks (older/alternate)
         if session_id:
             candidates.append((f"/sessions/{session_id}/infer", body))
             candidates.append((f"/sessions/{session_id}/infer/", body))
 
-        # generic infer endpoints
         candidates.append(("/infer", body))
         candidates.append(("/infer/", body))
-        candidates.append(("/api/infer", body))
-        candidates.append(("/api/infer/", body))
         candidates.append(("/v1/infer", body))
         candidates.append(("/v1/infer/", body))
 
@@ -181,7 +185,6 @@ class CommonsClient:
                 last_err = e
                 continue
 
-        # If none worked, throw the most recent error (helps you see the real path mismatch)
         if last_err:
             raise last_err
         raise CommonsError("infer failed: no candidate endpoints attempted")
@@ -221,12 +224,14 @@ class CommonsClient:
     def get_decision_commitments(self, session_id: str) -> Dict[str, Any]:
         chain = self.audit_export_chain(session_id)
         blocks = chain.get("blocks") or []
+
         decision_hashes: List[str] = []
         for b in blocks:
             if isinstance(b, dict):
                 payload_hash = b.get("payload_hash")
                 if isinstance(payload_hash, str) and len(payload_hash) == 64:
                     decision_hashes.append(payload_hash)
+
         return {
             "decision_hashes": decision_hashes,
             "latest_decision_hash": decision_hashes[-1] if decision_hashes else None,
