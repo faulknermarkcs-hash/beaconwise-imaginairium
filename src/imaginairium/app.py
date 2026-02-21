@@ -578,7 +578,9 @@ def _call_with_governed_inference(
                 continue
         # Per-provider timeouts: DeepSeek and Anthropic need more runway than Groq.
         # latency_tier: 1=fastest(groq) → 15s, 2→30s, 3→45s, 4→60s, 5→90s
-        _TIMEOUT_BY_LATENCY = {1: 45.0, 2: 60.0, 3: 75.0, 4: 90.0, 5: 120.0}
+        # Tier 1=groq(fast), 2=openai/deepseek/anthropic, 3-5=slower models
+        # Must be < Render proxy limit (~120s) minus Commons overhead (~10s)
+        _TIMEOUT_BY_LATENCY = {1: 45.0, 2: 55.0, 3: 65.0, 4: 80.0, 5: 100.0}
         call_timeout = _TIMEOUT_BY_LATENCY.get(spec.latency_tier, 30.0)
 
         # Evidence role: request citation resolution from Commons.
