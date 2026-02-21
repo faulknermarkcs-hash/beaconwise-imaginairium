@@ -47,7 +47,8 @@ class CommonsClient:
         headers = {"Authorization": f"Bearer {self.bearer_token}"} if self.bearer_token else {}
         timeout = httpx.Timeout(self.timeout_s)
 
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        # IMPORTANT: follow_redirects avoids 307 issues even if backend toggles slash behavior
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             resp = await client.request(method, url, headers=headers, json=json_body, params=params)
 
             if resp.status_code < 200 or resp.status_code >= 300:
@@ -81,12 +82,6 @@ class CommonsClient:
     # ------------------------------------------------------------------
 
     def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
-    body = {
-        "workspace_id": space_id,
-        "title": title,
-    }
-    return self.post("/sessions/", body)
-    
         """
         Brick 5-compatible session creation.
 
@@ -94,7 +89,7 @@ class CommonsClient:
             client.start_session(space_id=ws, title=title)
 
         Commons expects:
-            POST /sessions
+            POST /sessions/   (note trailing slash)
             {
                 "workspace_id": "...",
                 "title": "..."
@@ -117,16 +112,28 @@ class CommonsClient:
     # ------------------------------------------------------------------
 
     def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
-        return self.get(f"/audit/chain/{session_id}")
+        # supports either /audit/chain or /audit/export/chain depending on backend version
+        try:
+            return self.get(f"/audit/chain/{session_id}")
+        except CommonsError:
+            return self.get(f"/audit/export/chain/{session_id}")
 
     def audit_replay_verify(self, session_id: str) -> Dict[str, Any]:
-        return self.get(f"/audit/replay/{session_id}")
+        # supports either /audit/replay or /audit/export/replay depending on backend version
+        try:
+            return self.get(f"/audit/replay/{session_id}")
+        except CommonsError:
+            return self.get(f"/audit/export/replay/{session_id}")
 
     def audit_export_trace(self, session_id: str) -> Dict[str, Any]:
         return self.get(f"/audit/export/trace/{session_id}")
 
     def audit_export_keys(self) -> Dict[str, Any]:
-        return self.get("/audit/keys")
+        # supports either /audit/keys or /audit/export/keys
+        try:
+            return self.get("/audit/keys")
+        except CommonsError:
+            return self.get("/audit/export/keys")
 
     def get_auditor_bundle(self, session_id: str) -> bytes:
         return _run(self._get_async(f"/audit/bundle/{session_id}", raw=True))
