@@ -3120,6 +3120,70 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # TAB 2: EVIDENCE
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     with tab_evidence:
+        # ═══════════════════════════════════════════════════════════════════
+        # Brick 5 — Explainability Surfacing
+        # ═══════════════════════════════════════════════════════════════════
+        st.markdown("### Explainability (Brick 5)")
+        st.caption("Assumptions registry · Evidence sufficiency · Trace graph (from Commons decision artifact)")
+
+        sid = (st.session_state.get("session_id") or "").strip()
+        if sid:
+            try:
+                trace = client.audit_export_trace(sid)
+            except Exception as _e:
+                trace = {"error": str(_e)}
+        else:
+            trace = {"error": "No active session"}
+
+        if trace.get("error"):
+            st.info("Trace not available yet (publish a checkpoint / decision first).")
+        else:
+            suff = trace.get("evidence_sufficiency") or {}
+            cols = st.columns(4)
+            cols[0].metric("Sufficiency", str(suff.get("label", "—")))
+            cols[1].metric("Score", str(suff.get("score", "—")))
+            cols[2].metric("Verified", f"{suff.get('citations_verified', 0)} / {suff.get('required_verified', 0)}")
+            cols[3].metric("Total cites", str(suff.get("citations_total", 0)))
+
+            with st.expander("Assumptions registry"):
+                assumptions = trace.get("assumptions") or []
+                if not assumptions:
+                    st.write("No explicit assumptions captured.")
+                else:
+                    for a in assumptions[:50]:
+                        st.markdown(f"- {a}")
+
+            with st.expander("Citations"):
+                cites = trace.get("citations") or []
+                if not cites:
+                    st.write("No citations captured in decision artifact.")
+                else:
+                    rows = []
+                    for c in cites[:50]:
+                        if not isinstance(c, dict):
+                            continue
+                        rows.append({
+                            "title": c.get("title"),
+                            "year": c.get("year"),
+                            "source_type": c.get("source_type"),
+                            "evidence_strength": c.get("evidence_strength"),
+                            "verification_status": c.get("verification_status"),
+                            "identifier": c.get("identifier"),
+                        })
+                    st.dataframe(rows, use_container_width=True)
+
+            with st.expander("Evidence trace graph (nodes/edges)"):
+                tr = trace.get("trace") or {}
+                st.write({
+                    "decision_hash": tr.get("decision_hash"),
+                    "prompt_hash": tr.get("prompt_hash"),
+                    "node_count": tr.get("node_count"),
+                    "edge_count": tr.get("edge_count"),
+                })
+                st.dataframe(tr.get("nodes") or [], use_container_width=True)
+                st.dataframe(tr.get("edges") or [], use_container_width=True)
+
+        st.markdown("---")
         st.markdown("### Evidence Items")
         st.caption("All evidence contributions from deliberation. Items without source identifiers are labeled UNVERIFIED MODEL RECALL.")
         
@@ -3413,63 +3477,74 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             f'<div style="font-size:0.78em;color:#888;line-height:1.7;">{" · ".join(g_labels)}</div>',
             unsafe_allow_html=True
         )
+
+        # ── Brick 5: deterministic replay verification (server-side) ─────────
+        with st.expander("Deterministic Replay Verification (Brick 4/5)"):
+            sid = (st.session_state.get("session_id") or "").strip()
+            if not sid:
+                st.info("No active session.")
+            else:
+                if st.button("🔁 Verify replay integrity", key="bw_replay_verify"):
+                    try:
+                        # Commons only writes EPACK blocks when a checkpoint is published.
+                        # Without this, replay verification will always return 0 blocks.
+                        try:
+                            pub = client.checkpoint_publish(sid, note="ui_verify_replay")
+                            st.session_state["_last_checkpoint_publish"] = pub
+                        except Exception as e:
+                            st.session_state["_last_checkpoint_publish"] = {"ok": False, "error": str(e)}
+
+                        rep = client.audit_replay_verify(sid)
+                        st.session_state["_last_replay_verify"] = rep
+                    except Exception as e:
+                        st.session_state["_last_replay_verify"] = {"ok": False, "error": str(e)}
+
+                pub = st.session_state.get("_last_checkpoint_publish")
+                if pub:
+                    if pub.get("ok"):
+                        st.success("Checkpoint published (EPACK blocks written).")
+                    else:
+                        st.warning("Checkpoint publish failed (token may be missing checkpoint:publish scope).")
+                        if pub.get("error"):
+                            st.write(pub.get("error"))
+
+                rep = st.session_state.get("_last_replay_verify")
+                if rep:
+                    if rep.get("ok"):
+                        st.success(f"PASS — blocks verified: {rep.get('total_blocks')}")
+                    else:
+                        st.error("FAIL")
+                    if rep.get("error"):
+                        st.write(rep.get("error"))
+                    if isinstance(rep.get("results"), list):
+                        st.dataframe(rep.get("results"), use_container_width=True)
     
         st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
     
-        # ────────────────────────────────────────────────────────────────
-        # Brick 4: Deterministic Replay Verification (UI surfacing)
-        # ────────────────────────────────────────────────────────────────
-        sid = (st.session_state.get("session_id") or "").strip()
-
-        st.markdown("### Deterministic Replay Verification (Brick 4)")
-        st.caption("Recomputes EPACK header hashes and verifies Decision Object commitments (payload_hash ↔ decision_hash) and decision artifact integrity when available.")
-
-        if sid:
-            col_v1, col_v2 = st.columns([1, 2])
-            with col_v1:
-                if st.button("🔁 Verify Replay Integrity", use_container_width=True):
-                    try:
-                        report = client.audit_replay_verify(sid)
-                        st.session_state["replay_report"] = report
-                        st.session_state["replay_report_ts"] = datetime.now(timezone.utc).isoformat()
-                    except Exception as e:
-                        st.session_state["replay_report"] = {"ok": False, "error": str(e)}
-                        st.session_state["replay_report_ts"] = datetime.now(timezone.utc).isoformat()
-
-            with col_v2:
-                rep = st.session_state.get("replay_report")
-                if rep:
-                    ok = bool(rep.get("ok"))
-                    ts = (st.session_state.get("replay_report_ts") or "")[:19]
-                    if ok:
-                        st.success(f"✓ Replay verification PASSED ({rep.get('block_count', 0)} blocks) — {ts}")
-                    else:
-                        st.error(f"✗ Replay verification FAILED ({rep.get('block_count', 0)} blocks) — {ts}")
-
-            rep = st.session_state.get("replay_report")
-            if rep and rep.get("results"):
-                bad = [r for r in rep["results"] if not (r.get("hash_ok") and r.get("prev_link_ok") and r.get("commitment_ok") and (r.get("artifact_ok") is not False))]
-                st.write({"block_count": rep.get("block_count"), "fail_count": len(bad)})
-
-                with st.expander("View replay verification details"):
-                    rows = []
-                    for r in rep["results"]:
-                        rows.append({
-                            "idx": r.get("index"),
-                            "hash_ok": r.get("hash_ok"),
-                            "prev_ok": r.get("prev_link_ok"),
-                            "commit_ok": r.get("commitment_ok"),
-                            "artifact_ok": r.get("artifact_ok"),
-                            "payload_hash": (r.get("payload_hash") or "")[:14] + "…" if r.get("payload_hash") else None,
-                            "block_hash": (r.get("block_hash") or "")[:14] + "…" if r.get("block_hash") else None,
-                        })
-                    st.dataframe(rows, use_container_width=True, hide_index=True)
-
-                    if bad:
-                        st.markdown("**Failed blocks (raw):**")
-                        st.json(bad[:10])
+        # Line 3: Active Model Stack
+        active_models = st.session_state.get("active_models", {})
+        rotation_mode = st.session_state.get("rotation_mode", "round_robin")
+    
+        if active_models:
+            model_pills = []
+            for role in ["Primary", "Challenger", "Evidence", "Arbiter"]:
+                if role in active_models:
+                    model_pills.append(f'<b>{role}:</b> <code style="color:#5b9bd5;font-size:0.85em;">{active_models[role]}</code>')
+        
+            st.markdown(
+                f'<div style="font-size:0.76em;color:#888;line-height:1.7;">'
+                f'<b style="color:#aaa;">Active Stack:</b> {" · ".join(model_pills)} '
+                f'<span style="color:#666;">({rotation_mode})</span></div>',
+                unsafe_allow_html=True
+            )
         else:
-            st.info("Create a session and publish a checkpoint to generate EPACK blocks, then run replay verification.")
+            st.markdown(
+                f'<div style="font-size:0.76em;color:#666;">Active Stack: Not yet run · '
+                f'Rotation: {rotation_mode}</div>',
+                unsafe_allow_html=True
+            )
+    
+        st.markdown('</div>', unsafe_allow_html=True)
 
         st.markdown("### Audit & Export")
         st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")

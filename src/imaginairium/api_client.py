@@ -1,6 +1,18 @@
 """
 imaginairium/api_client.py — Async HTTP client for Commons API
-Brick 5 compatible + correct inference endpoint wiring for Commons.
+
+This client is intentionally tolerant to Commons route variations.
+Brick 5:
+- audit_export_trace(session_id)
+- audit_replay_verify(session_id)
+
+Brick 4 fix:
+- checkpoint_publish(session_id) so Commons writes EPACK blocks (required for replay verification)
+
+Also supports the current ImaginAIrium UI call signatures:
+- start_session(space_id=..., title=...)
+- post_message(session_id=..., content=..., role=..., provider=..., message_type=...)
+- infer(**kwargs) (used by provider wrappers)
 """
 
 from __future__ import annotations
@@ -22,6 +34,7 @@ def _run(coro):
         loop = asyncio.get_event_loop()
         if loop.is_running():
             import nest_asyncio  # type: ignore
+
             nest_asyncio.apply()
             return loop.run_until_complete(coro)
         return loop.run_until_complete(coro)
@@ -82,6 +95,7 @@ class CommonsClient:
 
     def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
         body = {"workspace_id": space_id, "title": title}
+        # prefer trailing slash (avoids FastAPI 307)
         return self.post("/sessions/", body)
 
     def post_message(
@@ -96,6 +110,7 @@ class CommonsClient:
         message_type: str = "comment",
         citations: Optional[List[Dict[str, Any]]] = None,
         reply_to: Optional[List[str]] = None,
+        **_ignored,
     ) -> Dict[str, Any]:
         if body is None:
             body = {
@@ -113,18 +128,23 @@ class CommonsClient:
         return self.get(f"/sessions/{session_id}/messages")
 
     # ------------------------------------------------------------------
+    # Checkpoints / Publish (REQUIRED for EPACK blocks)
+    # ------------------------------------------------------------------
+
+    def checkpoint_publish(self, session_id: str, *, note: str = "ui_publish") -> Dict[str, Any]:
+        body = {"note": note}
+        # current route in Commons repo
+        try:
+            return self.post(f"/sessions/{session_id}/checkpoints/publish", body)
+        except CommonsError:
+            # legacy alias
+            return self.post(f"/sessions/{session_id}/publish", body)
+
+    # ------------------------------------------------------------------
     # Inference (required by ImaginAIrium runtime)
     # ------------------------------------------------------------------
 
     def infer(self, **kwargs) -> Dict[str, Any]:
-        """
-        Calls Commons governed inference.
-
-        ✅ Commons route (confirmed from your repo):
-            POST /sessions/{session_id}/inference
-
-        We also keep a small fallback list for older deployments.
-        """
         session_id = kwargs.get("session_id") or kwargs.get("sid") or kwargs.get("session") or ""
         role = kwargs.get("role") or kwargs.get("panel_role") or "Primary"
         prompt = kwargs.get("prompt") or kwargs.get("user_text") or kwargs.get("query") or kwargs.get("text") or ""
@@ -152,30 +172,34 @@ class CommonsClient:
         if timeout_s is not None:
             body["timeout_s"] = float(timeout_s)
 
-        # Keep any extra args (Commons typically ignores unknown keys; safer than breaking UI callers)
+        # Keep extra keys to avoid breaking callers; Commons ignores unknown keys.
         for k, v in kwargs.items():
             if k not in body and k not in (
-                "sid", "session", "user_text", "query", "text",
-                "panel_role", "provider_id", "model_id", "vendor",
+                "sid",
+                "session",
+                "user_text",
+                "query",
+                "text",
+                "panel_role",
+                "provider_id",
+                "model_id",
+                "vendor",
             ):
                 body[k] = v
 
         candidates: List[Tuple[str, Dict[str, Any]]] = []
-
-        # ✅ Correct current Commons endpoint (PRIMARY)
+        # ✅ primary current endpoint (session-scoped)
         if session_id:
             candidates.append((f"/sessions/{session_id}/inference", body))
             candidates.append((f"/sessions/{session_id}/inference/", body))
 
-        # Fallbacks (older/alternate)
+        # Fallbacks
         if session_id:
             candidates.append((f"/sessions/{session_id}/infer", body))
             candidates.append((f"/sessions/{session_id}/infer/", body))
 
         candidates.append(("/infer", body))
         candidates.append(("/infer/", body))
-        candidates.append(("/v1/infer", body))
-        candidates.append(("/v1/infer/", body))
 
         last_err: Optional[Exception] = None
         for path, payload in candidates:
@@ -195,30 +219,33 @@ class CommonsClient:
 
     def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
         try:
-            return self.get(f"/audit/chain/{session_id}")
-        except CommonsError:
             return self.get(f"/audit/export/chain/{session_id}")
+        except CommonsError:
+            return self.get(f"/audit/chain/{session_id}")
 
     def audit_replay_verify(self, session_id: str) -> Dict[str, Any]:
         try:
-            return self.get(f"/audit/replay/{session_id}")
-        except CommonsError:
             return self.get(f"/audit/export/replay/{session_id}")
+        except CommonsError:
+            return self.get(f"/audit/replay/{session_id}")
 
     def audit_export_trace(self, session_id: str) -> Dict[str, Any]:
-        return self.get(f"/audit/export/trace/{session_id}")
+        try:
+            return self.get(f"/audit/export/trace/{session_id}")
+        except CommonsError:
+            return self.get(f"/audit/trace/{session_id}")
 
     def audit_export_keys(self) -> Dict[str, Any]:
         try:
-            return self.get("/audit/keys")
-        except CommonsError:
             return self.get("/audit/export/keys")
+        except CommonsError:
+            return self.get("/audit/keys")
 
     def get_auditor_bundle(self, session_id: str) -> bytes:
         return _run(self._get_async(f"/audit/bundle/{session_id}", raw=True))
 
     # ------------------------------------------------------------------
-    # Brick 3 helper
+    # Helpers
     # ------------------------------------------------------------------
 
     def get_decision_commitments(self, session_id: str) -> Dict[str, Any]:
