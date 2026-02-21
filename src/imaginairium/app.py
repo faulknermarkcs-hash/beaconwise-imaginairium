@@ -2883,13 +2883,22 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
     # Store active models + failover history for governance banner + audit export
     st.session_state["active_models"] = active_models_this_turn
     st.session_state["failover_history"] = failover_history
-    
-    # Reload stored messages from Commons
+
+    # Save role_responses so Evidence/Decision tabs can read them directly.
+    # This is the guaranteed fallback: always available regardless of Commons
+    # message storage status.
+    st.session_state["role_responses"] = dict(role_responses)
+
+    # Refresh from Commons, but ONLY overwrite local cache if Commons returns
+    # actual messages. If it returns empty (storage not yet flushed, or
+    # _append_message not deployed), keep the local cache from _ingest().
     try:
-        msgs = client.list_session_messages(session_id=sid)
-        st.session_state["messages"] = normalize_messages(msgs)
+        msgs = normalize_messages(client.list_session_messages(session_id=sid))
+        if msgs:
+            st.session_state["messages"] = msgs
+        # else: keep local cache built by _ingest() — don't overwrite with []
     except Exception:
-        pass
+        pass  # Keep local cache on any API error
     
     # ── Mark deliberation complete in session state ───────────────────────────
     st.session_state["deliberation_complete"] = True
@@ -2957,6 +2966,15 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         
         sid = (st.session_state.get("session_id") or "").strip()
         msgs = st.session_state.get("messages", [])
+        # Fallback: if messages empty but role_responses populated, synthesise msgs
+        if not msgs:
+            _rr = st.session_state.get("role_responses", {})
+            if _rr:
+                _mt = {"Primary": "proposal", "Challenger": "challenge",
+                       "Evidence": "evidence", "Arbiter": "arbitration"}
+                msgs = [{"role": r, "role_raw": r, "content": c,
+                         "message_type": _mt.get(r, "comment"), "message_id": None}
+                        for r, c in _rr.items() if c]
         
         # Extract Arbiter's final verdict (or Primary if no Arbiter)
         arbiter_msg = latest_by_role(msgs, "Arbiter", "Decision", "Final", "Judge", "Verdict")
@@ -3085,6 +3103,15 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.caption("All evidence contributions from deliberation. Items without source identifiers are labeled UNVERIFIED MODEL RECALL.")
         
         msgs = st.session_state.get("messages", [])
+        # Fallback: synthesise from role_responses if messages empty
+        if not msgs:
+            _rr = st.session_state.get("role_responses", {})
+            if _rr:
+                _mt = {"Primary": "proposal", "Challenger": "challenge",
+                       "Evidence": "evidence", "Arbiter": "arbitration"}
+                msgs = [{"role": r, "role_raw": r, "content": c,
+                         "message_type": _mt.get(r, "comment"), "message_id": None}
+                        for r, c in _rr.items() if c]
         evidence_msgs = select_by_role(msgs, "Evidence", "Sources", "Citations", "Grounding")
         
         if not evidence_msgs:
@@ -3233,6 +3260,14 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.markdown("### Conversation")
         
         all_msgs = st.session_state.get("messages", [])
+        if not all_msgs:
+            _rr = st.session_state.get("role_responses", {})
+            if _rr:
+                _mt = {"Primary": "proposal", "Challenger": "challenge",
+                       "Evidence": "evidence", "Arbiter": "arbitration"}
+                all_msgs = [{"role": r, "role_raw": r, "content": c,
+                             "message_type": _mt.get(r, "comment"), "message_id": None}
+                            for r, c in _rr.items() if c]
         run_start = st.session_state.get("current_run_started_at")
         showing_filtered = False
 
@@ -3443,6 +3478,14 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         with col2:
             if st.button("📋 Export Decision Only", use_container_width=True, disabled=not bool(sid)):
                 msgs = st.session_state.get("messages", [])
+                if not msgs:
+                    _rr = st.session_state.get("role_responses", {})
+                    if _rr:
+                        _mt = {"Primary": "proposal", "Challenger": "challenge",
+                               "Evidence": "evidence", "Arbiter": "arbitration"}
+                        msgs = [{"role": r, "role_raw": r, "content": c,
+                                 "message_type": _mt.get(r, "comment"), "message_id": None}
+                                for r, c in _rr.items() if c]
                 arbiter_msg = next((m for m in reversed(msgs) if m.get("role") == "Arbiter"), None)
                 primary_msg = next((m for m in reversed(msgs) if m.get("role") == "Primary"), None)
                 
@@ -3487,6 +3530,14 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.markdown("### Compliance Checks")
         
         msgs = st.session_state.get("messages", [])
+        if not msgs:
+            _rr = st.session_state.get("role_responses", {})
+            if _rr:
+                _mt = {"Primary": "proposal", "Challenger": "challenge",
+                       "Evidence": "evidence", "Arbiter": "arbitration"}
+                msgs = [{"role": r, "role_raw": r, "content": c,
+                         "message_type": _mt.get(r, "comment"), "message_id": None}
+                        for r, c in _rr.items() if c]
         evidence_msgs = [m for m in msgs if m.get("role") == "Evidence"]
         
         import re
