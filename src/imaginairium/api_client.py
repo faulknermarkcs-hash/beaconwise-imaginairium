@@ -81,6 +81,12 @@ class CommonsClient:
     # ------------------------------------------------------------------
 
     def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
+    body = {
+        "workspace_id": space_id,
+        "title": title,
+    }
+    return self.post("/sessions/", body)
+    
         """
         Brick 5-compatible session creation.
 
@@ -98,7 +104,7 @@ class CommonsClient:
             "workspace_id": space_id,
             "title": title,
         }
-        return self.post("/sessions", body)
+        return self.post("/sessions/", body)
 
     def post_message(self, session_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         return self.post(f"/sessions/{session_id}/messages", body)
