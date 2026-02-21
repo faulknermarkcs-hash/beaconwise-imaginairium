@@ -2939,13 +2939,26 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.warning("**Security warning (Commons)** — review server TE-CL ledger for details.")
 
     # ─── Auto-load messages if session exists ────────────────────────────────
+    # Always try to refresh if: no messages at all, OR messages are empty, OR
+    # deliberation just completed. This ensures tabs populate after deliberation
+    # AND after Render restarts that wipe session_state.
     sid = (st.session_state.get("session_id") or "").strip()
-    if sid and "messages" not in st.session_state:
+    _need_refresh = (
+        sid and (
+            "messages" not in st.session_state
+            or not st.session_state.get("messages")
+            or st.session_state.get("deliberation_complete")
+        )
+    )
+    if _need_refresh:
         try:
-            msgs = client.list_session_messages(session_id=sid)
-            st.session_state["messages"] = normalize_messages(msgs)
+            _fetched = normalize_messages(client.list_session_messages(session_id=sid))
+            if _fetched:
+                st.session_state["messages"] = _fetched
+            # Clear the deliberation_complete flag so we don't re-fetch on every click
+            st.session_state.pop("deliberation_complete", None)
         except Exception:
-            pass  # Session might not exist yet
+            pass  # Commons unreachable — tabs use role_responses fallback
 
     # ═══════════════════════════════════════════════════════════════════════
     # 4-TAB REGULATOR INTERFACE
