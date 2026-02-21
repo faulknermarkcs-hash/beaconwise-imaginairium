@@ -3416,30 +3416,60 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     
         st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
     
-        # Line 3: Active Model Stack
-        active_models = st.session_state.get("active_models", {})
-        rotation_mode = st.session_state.get("rotation_mode", "round_robin")
-    
-        if active_models:
-            model_pills = []
-            for role in ["Primary", "Challenger", "Evidence", "Arbiter"]:
-                if role in active_models:
-                    model_pills.append(f'<b>{role}:</b> <code style="color:#5b9bd5;font-size:0.85em;">{active_models[role]}</code>')
-        
-            st.markdown(
-                f'<div style="font-size:0.76em;color:#888;line-height:1.7;">'
-                f'<b style="color:#aaa;">Active Stack:</b> {" · ".join(model_pills)} '
-                f'<span style="color:#666;">({rotation_mode})</span></div>',
-                unsafe_allow_html=True
-            )
+        # ────────────────────────────────────────────────────────────────
+        # Brick 4: Deterministic Replay Verification (UI surfacing)
+        # ────────────────────────────────────────────────────────────────
+        sid = (st.session_state.get("session_id") or "").strip()
+
+        st.markdown("### Deterministic Replay Verification (Brick 4)")
+        st.caption("Recomputes EPACK header hashes and verifies Decision Object commitments (payload_hash ↔ decision_hash) and decision artifact integrity when available.")
+
+        if sid:
+            col_v1, col_v2 = st.columns([1, 2])
+            with col_v1:
+                if st.button("🔁 Verify Replay Integrity", use_container_width=True):
+                    try:
+                        report = client.audit_replay_verify(sid)
+                        st.session_state["replay_report"] = report
+                        st.session_state["replay_report_ts"] = datetime.now(timezone.utc).isoformat()
+                    except Exception as e:
+                        st.session_state["replay_report"] = {"ok": False, "error": str(e)}
+                        st.session_state["replay_report_ts"] = datetime.now(timezone.utc).isoformat()
+
+            with col_v2:
+                rep = st.session_state.get("replay_report")
+                if rep:
+                    ok = bool(rep.get("ok"))
+                    ts = (st.session_state.get("replay_report_ts") or "")[:19]
+                    if ok:
+                        st.success(f"✓ Replay verification PASSED ({rep.get('block_count', 0)} blocks) — {ts}")
+                    else:
+                        st.error(f"✗ Replay verification FAILED ({rep.get('block_count', 0)} blocks) — {ts}")
+
+            rep = st.session_state.get("replay_report")
+            if rep and rep.get("results"):
+                bad = [r for r in rep["results"] if not (r.get("hash_ok") and r.get("prev_link_ok") and r.get("commitment_ok") and (r.get("artifact_ok") is not False))]
+                st.write({"block_count": rep.get("block_count"), "fail_count": len(bad)})
+
+                with st.expander("View replay verification details"):
+                    rows = []
+                    for r in rep["results"]:
+                        rows.append({
+                            "idx": r.get("index"),
+                            "hash_ok": r.get("hash_ok"),
+                            "prev_ok": r.get("prev_link_ok"),
+                            "commit_ok": r.get("commitment_ok"),
+                            "artifact_ok": r.get("artifact_ok"),
+                            "payload_hash": (r.get("payload_hash") or "")[:14] + "…" if r.get("payload_hash") else None,
+                            "block_hash": (r.get("block_hash") or "")[:14] + "…" if r.get("block_hash") else None,
+                        })
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+                    if bad:
+                        st.markdown("**Failed blocks (raw):**")
+                        st.json(bad[:10])
         else:
-            st.markdown(
-                f'<div style="font-size:0.76em;color:#666;">Active Stack: Not yet run · '
-                f'Rotation: {rotation_mode}</div>',
-                unsafe_allow_html=True
-            )
-    
-        st.markdown('</div>', unsafe_allow_html=True)
+            st.info("Create a session and publish a checkpoint to generate EPACK blocks, then run replay verification.")
 
         st.markdown("### Audit & Export")
         st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")
