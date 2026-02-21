@@ -82,8 +82,12 @@ class CommonsClient:
         *,
         max_retries: Optional[int] = None,
         raw: bool = False,
+        httpx_timeout: Optional[float] = None,
     ):
-        """POST to *path*. Returns parsed JSON dict, or raw bytes if raw=True."""
+        """POST to *path*. Returns parsed JSON dict, or raw bytes if raw=True.
+        httpx_timeout overrides self.timeout_s for this call only — use for
+        inference calls where provider latency > default client timeout.
+        """
         url     = f"{self.base_url}{path}"
         headers = {"Authorization": f"Bearer {self.api_token}"}
         retries = self.max_retries if max_retries is None else max_retries
@@ -91,7 +95,8 @@ class CommonsClient:
         backoff   = 0.35
         last_exc: Optional[Exception] = None
 
-        async with httpx.AsyncClient(timeout=self.timeout_s) as client:
+        effective_timeout = httpx_timeout if httpx_timeout is not None else self.timeout_s
+        async with httpx.AsyncClient(timeout=effective_timeout) as client:
             for attempt in range(retries + 1):
                 try:
                     r = await client.post(url, headers=headers, json=payload)
@@ -159,9 +164,9 @@ class CommonsClient:
 
     # ── public sync API ───────────────────────────────────────────────────────
 
-    def post(self, path: str, payload: Dict[str, Any], max_retries: Optional[int] = None) -> Dict[str, Any]:
+    def post(self, path: str, payload: Dict[str, Any], max_retries: Optional[int] = None, httpx_timeout: Optional[float] = None) -> Dict[str, Any]:
         """Generic POST — returns JSON dict."""
-        return _run(self._post_async(path, payload, max_retries=max_retries))
+        return _run(self._post_async(path, payload, max_retries=max_retries, httpx_timeout=httpx_timeout))
 
     def get(self, path: str, params: Optional[Dict[str, Any]] = None, max_retries: Optional[int] = None) -> Dict[str, Any]:
         """Generic GET — returns JSON dict."""
@@ -239,7 +244,12 @@ class CommonsClient:
         if timeout_s is not None:
             payload["timeout_s"] = timeout_s
 
-        result = self.post(f"/sessions/{session_id}/inference", payload)
+        # httpx must wait longer than the provider timeout or it cuts the connection
+        # before Commons can relay the provider's response.
+        # Formula: provider_timeout + 20s overhead for Commons processing + network
+        _provider_t = timeout_s if timeout_s is not None else 60.0
+        _httpx_t    = _provider_t + 20.0
+        result = self.post(f"/sessions/{session_id}/inference", payload, httpx_timeout=_httpx_t)
         # Normalise: app.py reads result["response"], inference route returns "text"
         if "response" not in result and "text" in result:
             result["response"] = result["text"]
@@ -329,3 +339,4 @@ class CommonsClient:
             return self.get(f"/tecl/events/{epack_id}", params={"limit": limit})
         except CommonsError:
             return {"events": []}
+
