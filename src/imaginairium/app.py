@@ -2692,16 +2692,32 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             failover_history[role_name] = tried
             role_responses[role_name] = response_text
 
-            # Persist model output as a session message so Evidence/Decision tabs populate.
-            # Commons /sessions/{id}/inference returns text but does NOT auto-store messages.
+            # Write to local session_state cache immediately so Evidence/Decision
+            # tabs populate without requiring a Reload, even if API call fails.
+            mt_map = {
+                "Primary":    "proposal",
+                "Challenger": "challenge",
+                "Evidence":   "evidence",
+                "Arbiter":    "arbitration",
+            }
+            local_msg = {
+                "message_id":   None,
+                "role":         role_name,
+                "role_raw":     role_name,
+                "content":      response_text,
+                "provider":     getattr(chosen_model, "provider", None) or "",
+                "model":        getattr(chosen_model, "model", None) or "",
+                "message_type": mt_map.get(role_name, "comment"),
+            }
+            msgs_cache = st.session_state.setdefault("messages", [])
+            # Remove any previous message for this role (replace with latest)
+            st.session_state["messages"] = [
+                m for m in msgs_cache if m.get("role") != role_name
+            ] + [local_msg]
+
+            # Also persist to Commons (best-effort — failure doesn't break tabs)
             try:
-                mt_map = {
-                    "Primary":    "proposal",
-                    "Challenger": "challenge",
-                    "Evidence":   "evidence",
-                    "Arbiter":    "arbitration",
-                }
-                client.post_message(
+                result_post = client.post_message(
                     session_id=sid,
                     content=response_text,
                     role=role_name,
@@ -2709,8 +2725,11 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                     model=getattr(chosen_model, "model", None) or None,
                     message_type=mt_map.get(role_name, "comment"),
                 )
+                # Backfill message_id if available
+                if isinstance(result_post, dict) and result_post.get("message_id"):
+                    local_msg["message_id"] = result_post["message_id"]
             except Exception:
-                pass
+                pass  # Tabs already populated from local cache above
             st.session_state.setdefault("epack_meta", {})[role_name] = epack_meta
             if epack_meta.get("diversity_flag"):
                 st.session_state["diversity_warning"] = True
@@ -3580,4 +3599,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
