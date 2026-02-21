@@ -1609,10 +1609,20 @@ def render_session_controls(client: CommonsClient) -> None:
     if load:
         if current_sid:
             try:
-                msgs = client.list_session_messages(session_id=current_sid)
-                st.session_state["messages"] = normalize_messages(msgs)
-                st.success("✓ Messages reloaded")
-                st.rerun()  # Reload page to populate all tabs
+                _reloaded = normalize_messages(client.list_session_messages(session_id=current_sid))
+                if _reloaded:
+                    st.session_state["messages"] = _reloaded
+                    st.success(f"✓ Reloaded {len(_reloaded)} messages from Commons")
+                else:
+                    # Commons returned empty — clear stale messages so role_responses
+                    # fallback takes over on next render (works within same browser session)
+                    st.session_state.pop("messages", None)
+                    _rr = st.session_state.get("role_responses", {})
+                    if _rr:
+                        st.info(f"Commons has no stored messages — showing {len(_rr)} responses from current session.")
+                    else:
+                        st.warning("No messages found. Run a governed deliberation first.")
+                st.rerun()  # Re-render all tabs
             except Exception as e:
                 # Common failure: token is scoped to a different workspace than this session.
                 # Clear session to avoid repeated 403 loops that look like "providers failed".
@@ -2917,13 +2927,11 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
             icon="⚠️",
         )
 
-    # Anchor so the page doesn't jump — no st.rerun() here.
-    # The inline rendering above already shows all role outputs.
-    # Tabs (Evidence, Decision, Audit) refresh on next manual navigation.
-    st.markdown(
-        '<div id="deliberation-end" style="height:1px;"></div>',
-        unsafe_allow_html=True,
-    )
+    # Trigger a rerun so render_workspace re-executes with deliberation_complete=True.
+    # This makes Evidence, Decision, and Audit tabs populate immediately —
+    # no manual tab-click required. The rerun preserves session_state including
+    # role_responses and messages built by _ingest().
+    st.rerun()
 
 
 def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
@@ -3667,6 +3675,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
 
 
