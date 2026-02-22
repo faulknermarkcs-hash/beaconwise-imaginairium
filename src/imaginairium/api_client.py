@@ -1,20 +1,192 @@
+"""
+imaginairium/api_client.py — Async HTTP client for Commons API
+Brick 8–12 + Two-stage compatible
 
-import requests
+Fixes:
+- start_session(space_id=...) supported (Commons expects space_id in body for /sessions)
+- post_message(session_id=..., content=..., role=..., provider=..., message_type=...) supported
+- infer(...) hits POST /sessions/{id}/inference (INF-01)
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+
+class CommonsError(Exception):
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _run(coro):
+    """Run an async coroutine from sync Streamlit code (works even if a loop is running)."""
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            import nest_asyncio  # type: ignore
+            nest_asyncio.apply()
+            return loop.run_until_complete(coro)
+        return loop.run_until_complete(coro)
+    except RuntimeError:
+        return asyncio.run(coro)
 
 
 class CommonsClient:
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, bearer_token: str, timeout_s: float = 30.0):
         self.base_url = base_url.rstrip("/")
-        self.headers = {"Authorization": f"Bearer {token}"}
+        self.bearer_token = bearer_token
+        self.timeout_s = timeout_s
 
-    def infer(self, session_id: str, content: str):
-        url = f"{self.base_url}/sessions/{session_id}/infer"
-        r = requests.post(url, json={"content": content}, headers=self.headers)
-        r.raise_for_status()
-        return r.json()
+    async def _request_async(
+        self,
+        method: str,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        raw: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        headers = {"Authorization": f"Bearer {self.bearer_token}"} if self.bearer_token else {}
+        timeout = httpx.Timeout(timeout_s or self.timeout_s)
 
-    def export_chain(self, session_id: str):
-        url = f"{self.base_url}/audit/chain/{session_id}"
-        r = requests.get(url, headers=self.headers)
-        r.raise_for_status()
-        return r.json()
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.request(method, url, headers=headers, json=json_body, params=params)
+
+            if resp.status_code < 200 or resp.status_code >= 300:
+                raise CommonsError(
+                    f"{method} {path} failed: {resp.status_code} {resp.text}",
+                    resp.status_code,
+                )
+
+            if raw:
+                return resp.content
+
+            if resp.headers.get("content-type", "").startswith("application/json"):
+                return resp.json()
+
+            try:
+                return resp.json()
+            except Exception:
+                return {"text": resp.text}
+
+    def post(self, path: str, body: Dict[str, Any], *, timeout_s: Optional[float] = None) -> Dict[str, Any]:
+        return _run(self._request_async("POST", path, json_body=body, timeout_s=timeout_s))
+
+    def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return _run(self._request_async("GET", path, params=params))
+
+    async def _get_async(self, path: str, params: Optional[Dict[str, Any]] = None, raw: bool = False):
+        return await self._request_async("GET", path, params=params, raw=raw)
+
+    # ------------------------------------------------------------------
+    # Sessions
+    # ------------------------------------------------------------------
+
+    def start_session(self, space_id: str, title: str = "") -> Dict[str, Any]:
+        """
+        Commons expects:
+            POST /sessions/
+            { "space_id": "...", "title": "..." }
+        """
+        body = {"space_id": space_id, "title": title}
+        return self.post("/sessions/", body)
+
+    def post_message(
+        self,
+        session_id: str,
+        *,
+        content: str,
+        role: str,
+        provider: str,
+        message_type: str = "comment",
+        reply_to: Optional[List[str]] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        UI-friendly wrapper.
+
+        Commons expects:
+            POST /sessions/{id}/messages
+            { role, provider, message_type, content, reply_to, meta }
+        """
+        body = {
+            "role": role,
+            "provider": provider,
+            "message_type": message_type,
+            "content": content,
+            "reply_to": reply_to or [],
+            "meta": meta or {},
+        }
+        return self.post(f"/sessions/{session_id}/messages", body)
+
+    def list_session_messages(self, session_id: str) -> List[Dict[str, Any]]:
+        out = self.get(f"/sessions/{session_id}/messages")
+        # Commons returns list; keep defensive
+        if isinstance(out, list):
+            return out
+        if isinstance(out, dict) and isinstance(out.get("messages"), list):
+            return out["messages"]
+        return []
+
+    # ------------------------------------------------------------------
+    # Inference (INF-01)
+    # ------------------------------------------------------------------
+
+    def infer(
+        self,
+        *,
+        session_id: str,
+        role: str,
+        prompt: str,
+        system: str,
+        provider: str,
+        model: str,
+        timeout_s: float = 55.0,
+        resolve_citations: bool = False,
+        citation_max: int = 10,
+    ) -> Dict[str, Any]:
+        """
+        POST /sessions/{id}/inference
+        """
+        body = {
+            "role": role,
+            "prompt": prompt,
+            "system": system,
+            "provider": provider,
+            "model": model,
+            "timeout_s": timeout_s,
+            "resolve_citations": resolve_citations,
+            "citation_max": citation_max,
+        }
+        return self.post(f"/sessions/{session_id}/inference", body, timeout_s=timeout_s)
+
+    # ------------------------------------------------------------------
+    # Audit exports
+    # ------------------------------------------------------------------
+
+    def audit_export_chain(self, session_id: str) -> Dict[str, Any]:
+        return self.get(f"/audit/chain/{session_id}")
+
+    def audit_replay_verify(self, session_id: str) -> Dict[str, Any]:
+        return self.get(f"/audit/replay/{session_id}")
+
+    def audit_export_trace(self, session_id: str) -> Dict[str, Any]:
+        return self.get(f"/audit/export/trace/{session_id}")
+
+    def audit_export_keys(self) -> Dict[str, Any]:
+        return self.get("/audit/keys")
+
+    def get_auditor_bundle(self, session_id: str) -> bytes:
+        return _run(self._get_async(f"/audit/bundle/{session_id}", raw=True))
+
+    # ------------------------------------------------------------------
+    # TE-CL (optional telemetry)
+    # ------------------------------------------------------------------
+
+    def get_tecl_events(self, epack_id: str, limit: int = 200) -> Dict[str, Any]:
+        return self.get(f"/tecl/events/{epack_id}", params={"limit": limit})
