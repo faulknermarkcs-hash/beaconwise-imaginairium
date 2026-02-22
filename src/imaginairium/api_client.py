@@ -181,6 +181,16 @@ class CommonsClient:
     def audit_export_keys(self) -> Dict[str, Any]:
         return self.get("/audit/keys")
 
+
+    def finalize_session(self, session_id: str, *, note: str = "") -> dict:
+        """POST /sessions/{session_id}/finalize — record human sign-off."""
+        from datetime import datetime, timezone
+        return self.post(f"/sessions/{session_id}/finalize", {
+            "finalized_at": datetime.now(timezone.utc).isoformat(),
+            "finalized_by": "human-operator",
+            "note": note,
+        })
+
     def get_auditor_bundle(self, session_id: str) -> bytes:
         return _run(self._get_async(f"/audit/bundle/{session_id}", raw=True))
 
