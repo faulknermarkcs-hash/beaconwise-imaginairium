@@ -190,3 +190,105 @@ class CommonsClient:
 
     def get_tecl_events(self, epack_id: str, limit: int = 200) -> Dict[str, Any]:
         return self.get(f"/tecl/events/{epack_id}", params={"limit": limit})
+
+    # ------------------------------------------------------------------
+    # TE-CL bundle
+    # ------------------------------------------------------------------
+
+    def get_tecl_bundle(self, epack_id: str) -> Optional[bytes]:
+        try:
+            return _run(self._get_async(f"/tecl/bundle/{epack_id}", raw=True))
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # Evidence (Brick 8)
+    # ------------------------------------------------------------------
+
+    def evidence_resolve(
+        self,
+        *,
+        text: str = "",
+        candidates: Optional[list] = None,
+        max_items: int = 12,
+    ) -> dict:
+        body: dict = {"max_items": max_items}
+        if candidates:
+            body["candidates"] = candidates
+        elif text:
+            body["text"] = text
+        return self.post("/evidence/resolve", body)
+
+    def evidence_drift(self, limit: int = 50) -> dict:
+        return self.get("/evidence/drift", params={"limit": limit})
+
+    # ------------------------------------------------------------------
+    # Telemetry (Brick 9)
+    # ------------------------------------------------------------------
+
+    def telemetry_summary(self, session_id: str) -> dict:
+        try:
+            return self.get(f"/telemetry/{session_id}/summary")
+        except Exception:
+            return {"ok": False, "error": "telemetry unavailable"}
+
+    # ------------------------------------------------------------------
+    # Oversight queue (Brick 10)
+    # ------------------------------------------------------------------
+
+    def oversight_queue(self) -> dict:
+        try:
+            return self.get("/oversight/queue")
+        except Exception:
+            return {"items": []}
+
+    def oversight_enqueue(
+        self,
+        session_id: str,
+        reason: str = "manual_review",
+        severity: str = "MEDIUM",
+        note: str = "",
+    ) -> dict:
+        return self.post("/oversight/enqueue", {
+            "session_id": session_id,
+            "reason": reason,
+            "severity": severity,
+            "note": note,
+        })
+
+    # ------------------------------------------------------------------
+    # Deployment status (Brick 11)
+    # ------------------------------------------------------------------
+
+    def deployment_status(self) -> dict:
+        try:
+            return self.get("/deployment/status")
+        except Exception:
+            return {"ok": False, "error": "deployment status unavailable"}
+
+    # ------------------------------------------------------------------
+    # Liability log (Brick 12)
+    # ------------------------------------------------------------------
+
+    def liability_log(self, session_id: str) -> dict:
+        try:
+            return self.get(f"/liability/{session_id}")
+        except Exception:
+            return {"count": 0, "items": []}
+
+    def liability_add(
+        self,
+        session_id: str,
+        *,
+        decision_hash: str = "",
+        domain: str = "GENERAL",
+        risk_level: str = "UNKNOWN",
+        responsibility: str = "human",
+    ) -> dict:
+        return self.post("/liability/log", {
+            "session_id":      session_id,
+            "decision_hash":   decision_hash,
+            "domain":          domain,
+            "risk_level":      risk_level,
+            "responsibility":  responsibility,
+        })
