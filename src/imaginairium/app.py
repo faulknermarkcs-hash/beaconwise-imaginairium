@@ -1635,6 +1635,45 @@ def render_session_controls(client: CommonsClient) -> None:
                 else:
                     st.error(f"Reload failed: {e}")
 
+    # ------------------------------------------------------------------
+    # Brick 7 — Policy Runtime (pinned + auditable)
+    # ------------------------------------------------------------------
+    with st.expander("Policy (Brick 7)", expanded=False):
+        try:
+            active = client.policies_active()
+            a = (active.get("active") or {})
+            st.write({
+                "policy_id": a.get("policy_id"),
+                "policy_version": a.get("policy_version"),
+                "policy_sha256": a.get("policy_sha256"),
+            })
+            if active.get("errors"):
+                st.warning({"policy_validation_errors": active.get("errors")})
+
+            # Admin-only activation (will 403 if token lacks workspace:admin)
+            pol_list = client.policies_list()
+            items = pol_list.get("items") or []
+            options = []
+            for it in items:
+                pid = it.get("policy_id")
+                pv = it.get("policy_version")
+                if pid and pv:
+                    options.append(f"{pid} @ {pv}")
+
+            if options:
+                choice = st.selectbox("Switch active policy (admin)", options, index=options.index(f"{a.get('policy_id')} @ {a.get('policy_version')}") if f"{a.get('policy_id')} @ {a.get('policy_version')}" in options else 0)
+                if st.button("Activate selected policy"):
+                    pid, pv = choice.split(" @ ", 1)
+                    try:
+                        client.policies_set_active(pid, pv)
+                        st.success("Active policy updated. New sessions will pin this policy.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Activate failed: {e}")
+        except Exception as e:
+            st.info(f"Policy registry unavailable: {e}")
+
+
 def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
     """Run full multi-AI governed deliberation via Commons inference endpoint.
 
@@ -2770,190 +2809,47 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 committed_providers=committed,
             )
 
-        
-# ──────────────────────────────────────────────────────────────────
-
-        # ──────────────────────────────────────────────────────────────────
-        # Brick 6.1: 2-pass run order (faster)
-        #   1) Human query (already captured)
-        #   2) Primary + Challenger answer independently (parallel)
-        #   3) Evidence populates in parallel; Arbiter judges once
-        # This removes the "everyone revises after seeing each other" round.
-        # ──────────────────────────────────────────────────────────────────
-        two_round_mode = bool(st.session_state.get("two_round_mode", True))
-
-        base_context = convo_context  # do NOT contaminate Primary/Challenger independence
-
-        def _call_role(role_name: str, context: str, committed: Dict[str, str]):
-            return _call(role_name, context, committed)
-
-        if two_round_mode:
-            import concurrent.futures as _cf
-
-            # Run Primary + Challenger independently, and Evidence concurrently.
-            _render_progress(0)
-            with st.spinner("Primary + Challenger (independent) + Evidence…"):
-                with _cf.ThreadPoolExecutor(max_workers=3) as ex:
-                    fut_primary = ex.submit(_call_role, "Primary", base_context, {})
-                    fut_chall   = ex.submit(_call_role, "Challenger", base_context, {})
-                    fut_evid    = ex.submit(_call_role, "Evidence", base_context, {})
-
-                    # Primary is hard requirement
-                    try:
-                        p_res = fut_primary.result()
-                    except RuntimeError as e:
-                        err_str = str(e)
-                        if "GOVERNANCE BLOCK" in err_str:
-                            st.error(
-                                "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                                f"{err_str}\n\n"
-                                "The panel cannot produce a valid Primary decision under current provider availability."
-                            )
-                        else:
-                            st.error(f"Primary failed: {err_str}")
-                        return
-
-                    # Challenger is strongly preferred; if it fails we continue (arbiter will note)
-                    c_res = None
-                    try:
-                        c_res = fut_chall.result()
-                    except RuntimeError as e:
-                        st.warning(f"Challenger failed (continuing): {str(e)}")
-
-                    # Evidence is best-effort with a soft timeout
-                    e_res = None
-                    evidence_timeout_s = float(st.session_state.get("evidence_soft_timeout_s", 25.0))
-                    try:
-                        e_res = fut_evid.result(timeout=evidence_timeout_s)
-                    except Exception as e:
-                        # Timeout or error: continue to arbitration with explicit marker
-                        try:
-                            fut_evid.cancel()
-                        except Exception:
-                            pass
-                        st.info(f"Evidence not ready (continuing to arbitration): {type(e).__name__}")
-
-            # Ingest Primary
-            response_text, chosen_model, tried, epack_meta = p_res
-            _ingest("Primary", response_text, chosen_model, tried, epack_meta)
-            _render_progress(1)
-            _render_role("Primary", response_text)
-
-            # Ingest Challenger (if present)
-            challenger_text = ""
-            if c_res is not None:
-                response_text, chosen_model, tried, epack_meta = c_res
-                challenger_text = response_text
-                _ingest("Challenger", response_text, chosen_model, tried, epack_meta)
-                _render_progress(2)
-                _render_role("Challenger", response_text)
-            else:
-                challenger_text = "Challenger unavailable for this run (provider failures)."
-
-            # Ingest Evidence (if present)
-            evidence_text = ""
-            if e_res is not None:
-                response_text, chosen_model, tried, epack_meta = e_res
-                evidence_text = response_text
-                _ingest("Evidence", response_text, chosen_model, tried, epack_meta)
-                _render_progress(3)
-                _render_role("Evidence", response_text)
-            else:
-                evidence_text = "Evidence timed out or unavailable for this run."
-
-            # Arbiter judges once using all available artifacts.
-            arbiter_context = (
-                base_context
-                + f"\n\nPrimary: {role_responses.get('Primary','')}"
-                + f"\n\nChallenger: {role_responses.get('Challenger', challenger_text)}"
-                + f"\n\nEvidence: {role_responses.get('Evidence', evidence_text)}"
-            )
-
-            committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
-            with st.spinner("Arbiter deliberating…"):
-                try:
-                    response_text, chosen_model, tried, epack_meta = _call("Arbiter", arbiter_context, committed_final)
-                    _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
-                except RuntimeError as e:
-                    err_str = str(e)
-                    if "GOVERNANCE BLOCK" in err_str:
-                        st.error(
-                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                            f"{err_str}\n\n"
-                            "The panel cannot produce a valid Arbiter decision under current provider availability."
-                        )
-                    else:
-                        st.error(f"Arbiter failed: {err_str}")
-                    return
-            _render_role("Arbiter", response_text)
-
-        else:
-            # Legacy order (Brick ≤6): Primary → (Challenger + Evidence) → Arbiter
-            # Primary (always first)
-            _render_progress(0)
-            with st.spinner("Primary deliberating…"):
-                try:
-                    response_text, chosen_model, tried, epack_meta = _call(
-                        "Primary",
-                        convo_context,
-                        committed={r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()},
+        # Primary (always first)
+        _render_progress(0)
+        with st.spinner("Primary deliberating…"):
+            try:
+                response_text, chosen_model, tried, epack_meta = _call(
+                    "Primary",
+                    convo_context,
+                    committed={r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()},
+                )
+                _ingest("Primary", response_text, chosen_model, tried, epack_meta)
+            except RuntimeError as e:
+                err_str = str(e)
+                if "GOVERNANCE BLOCK" in err_str:
+                    st.error(
+                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                        f"{err_str}\n\n"
+                        "The panel cannot produce a valid Primary decision under current provider availability."
                     )
-                    _ingest("Primary", response_text, chosen_model, tried, epack_meta)
-                except RuntimeError as e:
-                    err_str = str(e)
-                    if "GOVERNANCE BLOCK" in err_str:
-                        st.error(
-                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                            f"{err_str}\n\n"
-                            "The panel cannot produce a valid Primary decision under current provider availability."
-                        )
-                    else:
-                        st.error(f"Primary failed: {err_str}")
-                    return
-            _render_progress(1)
-            _render_role("Primary", role_responses["Primary"])
-            convo_context += f"\n\nPrimary: {role_responses['Primary']}"
+                else:
+                    st.error(f"Primary failed: {err_str}")
+                return
+        _render_progress(1)
+        _render_role("Primary", role_responses["Primary"])
+        convo_context += f"\n\nPrimary: {role_responses['Primary']}"
 
-            committed_after_primary = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+        committed_after_primary = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
 
-            # Challenger + Evidence (parallel if enabled)
-            if fast_parallel:
-                import concurrent.futures as _cf
-                with st.spinner("Challenger + Evidence deliberating…"):
-                    with _cf.ThreadPoolExecutor(max_workers=2) as ex:
-                        futs = {
-                            ex.submit(_call, "Challenger", convo_context, committed_after_primary): "Challenger",
-                            ex.submit(_call, "Evidence", convo_context, committed_after_primary): "Evidence",
-                        }
-                        results: Dict[str, Any] = {}
-                        for fut in _cf.as_completed(futs):
-                            rname = futs[fut]
-                            try:
-                                results[rname] = fut.result()
-                            except RuntimeError as e:
-                                err_str = str(e)
-                                if "GOVERNANCE BLOCK" in err_str:
-                                    st.error(
-                                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                                        f"{err_str}\n\n"
-                                        f"The panel cannot produce a valid {rname} decision under current provider availability."
-                                    )
-                                else:
-                                    st.error(f"{rname} failed: {err_str}")
-                                return
-                for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
-                    response_text, chosen_model, tried, epack_meta = results[rname]
-                    _ingest(rname, response_text, chosen_model, tried, epack_meta)
-                    _render_progress(idx + 1)
-                    _render_role(rname, response_text)
-                    convo_context += f"\n\n{rname}: {response_text}"
-            else:
-                for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
-                    _render_progress(idx)
-                    with st.spinner(f"{rname} deliberating…"):
+        # Challenger + Evidence (parallel if enabled)
+        if fast_parallel:
+            import concurrent.futures as _cf
+            with st.spinner("Challenger + Evidence deliberating…"):
+                with _cf.ThreadPoolExecutor(max_workers=2) as ex:
+                    futs = {
+                        ex.submit(_call, "Challenger", convo_context, committed_after_primary): "Challenger",
+                        ex.submit(_call, "Evidence", convo_context, committed_after_primary): "Evidence",
+                    }
+                    results: Dict[str, Any] = {}
+                    for fut in _cf.as_completed(futs):
+                        rname = futs[fut]
                         try:
-                            response_text, chosen_model, tried, epack_meta = _call(rname, convo_context, committed_after_primary)
-                            _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                            results[rname] = fut.result()
                         except RuntimeError as e:
                             err_str = str(e)
                             if "GOVERNANCE BLOCK" in err_str:
@@ -2965,28 +2861,55 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                             else:
                                 st.error(f"{rname} failed: {err_str}")
                             return
-                    _render_role(rname, response_text)
-                    convo_context += f"\n\n{rname}: {response_text}"
+            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                response_text, chosen_model, tried, epack_meta = results[rname]
+                _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                _render_progress(idx + 1)
+                _render_role(rname, response_text)
+                convo_context += f"\n\n{rname}: {response_text}"
+        else:
+            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                _render_progress(idx)
+                with st.spinner(f"{rname} deliberating…"):
+                    try:
+                        response_text, chosen_model, tried, epack_meta = _call(rname, convo_context, committed_after_primary)
+                        _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                    except RuntimeError as e:
+                        err_str = str(e)
+                        if "GOVERNANCE BLOCK" in err_str:
+                            st.error(
+                                "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                                f"{err_str}\n\n"
+                                f"The panel cannot produce a valid {rname} decision under current provider availability."
+                            )
+                        else:
+                            st.error(f"{rname} failed: {err_str}")
+                        return
+                _render_role(rname, response_text)
+                convo_context += f"\n\n{rname}: {response_text}"
 
-            # Arbiter (last)
-            _render_progress(3)
-            committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
-            with st.spinner("Arbiter deliberating…"):
-                try:
-                    response_text, chosen_model, tried, epack_meta = _call("Arbiter", convo_context, committed_final)
-                    _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
-                except RuntimeError as e:
-                    err_str = str(e)
-                    if "GOVERNANCE BLOCK" in err_str:
-                        st.error(
-                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                            f"{err_str}\n\n"
-                            "The panel cannot produce a valid Arbiter decision under current provider availability."
-                        )
-                    else:
-                        st.error(f"Arbiter failed: {err_str}")
-                    return
-            _render_role("Arbiter", response_text)
+        # Arbiter (last)
+        _render_progress(3)
+        committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+        with st.spinner("Arbiter deliberating…"):
+            try:
+                response_text, chosen_model, tried, epack_meta = _call("Arbiter", convo_context, committed_final)
+                _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
+            except RuntimeError as e:
+                err_str = str(e)
+                if "GOVERNANCE BLOCK" in err_str:
+                    st.error(
+                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                        f"{err_str}\n\n"
+                        "The panel cannot produce a valid Arbiter decision under current provider availability."
+                    )
+                else:
+                    st.error(f"Arbiter failed: {err_str}")
+                return
+        _render_progress(4)
+        _render_role("Arbiter", role_responses["Arbiter"])
+        convo_context += f"\n\nArbiter: {role_responses['Arbiter']}"
+
     # ── Provider diversity check (before telemetry) ──────────────────────────
     diversity = _check_provider_diversity(active_models_this_turn, failover_history)
     st.session_state["provider_diversity"] = diversity

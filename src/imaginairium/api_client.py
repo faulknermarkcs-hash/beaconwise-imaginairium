@@ -164,13 +164,30 @@ class CommonsClient:
             "mismatches": mismatches,
         }
 
-    # ---------------------------------------------------------------------
-    # Brick 6 — Automated Risk Testing
-    # ---------------------------------------------------------------------
 
-    def risk_run(self, session_id: str, suite: str = "standard") -> Dict[str, Any]:
-        """Run deterministic risk tests server-side (Commons)."""
-        return self.post(f"/risk/run/{session_id}", {"suite": suite})
+    # ------------------------------------------------------------------
+    # Brick 7 — Policy registry
+    # ------------------------------------------------------------------
 
-    def risk_history(self, session_id: str) -> Dict[str, Any]:
-        return self.get(f"/risk/history/{session_id}")
+    def policies_list(self) -> Dict[str, Any]:
+        return self.get("/policies")
+
+    def policies_active(self) -> Dict[str, Any]:
+        return self.get("/policies/active")
+
+    def policies_set_active(self, policy_id: str, policy_version: str | None = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"policy_id": policy_id}
+        if policy_version is not None:
+            body["policy_version"] = policy_version
+        return self.post("/policies/active", body)
+
+    def policies_validate(self, policy_id: str | None = None, policy_version: str | None = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {}
+        if policy_id is not None:
+            body["policy_id"] = policy_id
+        if policy_version is not None:
+            body["policy_version"] = policy_version
+        return self.post("/policies/validate", body)
+
+    def policies_mapping(self) -> Dict[str, Any]:
+        return self.get("/policies/mapping")
