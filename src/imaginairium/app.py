@@ -2557,29 +2557,31 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
 
         elif role_key == "evidence":
             return base_identity + (
-                "Your output must be structured CLAIM → EVIDENCE pairs only. No prose. No opinion.\n"
-                "You are the citation authority for this deliberation.\n\n"
-                "For each major claim in this deliberation, provide:\n\n"
-                "CLAIM: [exact claim]\n"
-                "EVIDENCE: [specific study result, guideline grade, standard reference, or data point]\n"
-                "SOURCE: [Author/Org, Year, Publication] DOI: [actual DOI e.g. 10.1093/ndt/gft203] "
-                "or URL: [direct link e.g. https://pubmed.ncbi.nlm.nih.gov/PMID/] "
-                "— [VERIFIED] or [RECALLED]\n"
-                "CONFIDENCE: [HIGH/MOD/LOW] — [one sentence]\n"
-                "CONFLICTS: [contradicting evidence, limitations, or 'None identified']\n\n"
-                "CRITICAL: Every SOURCE line MUST contain either a DOI (format: 10.XXXX/XXXX) "
-                "or a direct URL. If you do not have the exact DOI, provide a PubMed search URL "
-                "like https://pubmed.ncbi.nlm.nih.gov/?term=AUTHOR+YEAR+KEYWORD or a "
-                "Google Scholar link. Citing without a DOI or URL is not permitted.\n\n"
-                "Cover: the primary claim, each alternative/differential, each recommended action, "
-                "and any best-practice items not yet cited in the deliberation.\n"
-                "Do not skip claims. Do not write prose."
+                "Your ONLY job is to extract and assess claims. You do NOT provide citations, DOIs, or URLs.\n"
+                "Citation lookup is handled automatically after your output. Do not invent sources.\n\n"
+                "For each major claim in this deliberation, output exactly this structure:\n\n"
+                "CLAIM: [exact claim from the deliberation, verbatim or minimally paraphrased]\n"
+                "ASSESSMENT: [what the evidence base looks like — e.g. well-established, contested, "
+                "no RCT data, expert consensus only, animal studies only, theoretical]\n"
+                "SEARCH TERMS: [3-6 keywords a librarian would use to find supporting literature]\n"
+                "CONFIDENCE: [HIGH/MOD/LOW] — [one sentence explaining why]\n"
+                "CONFLICTS: [contradicting evidence, known limitations, or None identified]\n\n"
+                "CRITICAL RULES:\n"
+                "- Do NOT write any DOI, PMID, author name, paper title, or URL\n"
+                "- Do NOT write SOURCE: lines\n"
+                "- If you are uncertain whether a claim is supported, say so in ASSESSMENT\n"
+                "- Absence of evidence IS a valid finding — state it explicitly\n"
+                "- No prose, no preamble. Structured output only.\n\n"
+                "Cover every material claim from Primary and Challenger. Do not skip any."
                 + knowledge_block
             )
 
         else:  # arbiter
             return base_identity + (
                 "You have reviewed all specialist opinions. You issue the final governed decision record.\n\n"
+                "IMPORTANT: Treat the Evidence role output as UNVERIFIED MODEL CLAIMS. "
+                "Citations attached to evidence items were retrieved automatically and may not support the claims. "
+                "Evaluate claims on their logical merit and stated confidence, not on citation presence.\n\n"
                 "Structure your decision record as follows:\n\n"
                 "1. FINAL POSITION:\n"
                 "   The panel's agreed conclusion. Be decisive. State confidence level [HIGH/MOD/LOW] "
@@ -3221,12 +3223,21 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
                 # ── Build citation HTML block ──────────────────────────────
                 cite_html = ""
                 if all_resolved:
-                    cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#5b9bd5;">📎 Resolved Citations</div>'
+                    cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#5b9bd5;">📎 Retrieved Citations (PubMed)</div>'
                     for c in all_resolved[:12]:
-                        t     = c.get("title") or c.get("identifier") or "—"
-                        u     = c.get("url") or ""
-                        parts = [p for p in [c.get("kind","").upper(), c.get("year",""), c.get("venue","")] if p]
-                        cite_html += _render_citation_row(t, u, " · ".join(parts))
+                        t      = c.get("title") or c.get("identifier") or "—"
+                        u      = c.get("url") or ""
+                        status = c.get("resolve_status", "")
+                        parts  = [p for p in [c.get("kind","").upper(), c.get("year",""), c.get("venue","")] if p]
+                        if status == "CLAIM_UNMATCHED":
+                            badge = '<span style="color:#e05c5c;font-size:0.75em;font-weight:700;margin-left:6px;">[CLAIM UNMATCHED]</span>'
+                        elif status == "DOI_RESOLVED":
+                            badge = '<span style="color:#5b9bd5;font-size:0.75em;font-weight:700;margin-left:6px;">[DOI RESOLVED]</span>'
+                        elif status == "URL_ONLY":
+                            badge = '<span style="color:#888;font-size:0.75em;font-weight:700;margin-left:6px;">[URL]</span>'
+                        else:
+                            badge = ""
+                        cite_html += _render_citation_row(t + badge, u, " · ".join(parts))
                 elif has_links:
                     cite_html += '<div style="margin-top:10px;font-size:0.8em;font-weight:600;color:#5b9bd5;">🔗 Links in Response</div>'
                     for u in urls[:6]:
