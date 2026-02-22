@@ -3042,9 +3042,15 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             with col_fin:
                 if human_fin_req and not st.session_state.get("decision_finalized"):
                     if st.button("✓ Finalize Decision", type="primary", use_container_width=True):
+                        finalized_at = datetime.now(timezone.utc).isoformat()
                         st.session_state["decision_finalized"] = True
-                        st.session_state["finalized_at"] = datetime.now(timezone.utc).isoformat()
+                        st.session_state["finalized_at"] = finalized_at
                         st.session_state["finalized_by"] = "human-operator"
+                        # Persist to Commons so audit bundle captures it
+                        try:
+                            _get_client().finalize_session(sid)
+                        except Exception as _fe:
+                            st.warning(f"Finalization recorded locally but not persisted to Commons: {_fe}")
                         st.success("Decision finalized and locked.")
                         st.rerun()
                 elif st.session_state.get("decision_finalized"):
@@ -3762,6 +3768,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
 
