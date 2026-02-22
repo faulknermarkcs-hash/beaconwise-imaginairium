@@ -2770,47 +2770,190 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                 committed_providers=committed,
             )
 
-        # Primary (always first)
-        _render_progress(0)
-        with st.spinner("Primary deliberating…"):
-            try:
-                response_text, chosen_model, tried, epack_meta = _call(
-                    "Primary",
-                    convo_context,
-                    committed={r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()},
-                )
-                _ingest("Primary", response_text, chosen_model, tried, epack_meta)
-            except RuntimeError as e:
-                err_str = str(e)
-                if "GOVERNANCE BLOCK" in err_str:
-                    st.error(
-                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                        f"{err_str}\n\n"
-                        "The panel cannot produce a valid Primary decision under current provider availability."
-                    )
-                else:
-                    st.error(f"Primary failed: {err_str}")
-                return
-        _render_progress(1)
-        _render_role("Primary", role_responses["Primary"])
-        convo_context += f"\n\nPrimary: {role_responses['Primary']}"
+        
+# ──────────────────────────────────────────────────────────────────
 
-        committed_after_primary = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+        # ──────────────────────────────────────────────────────────────────
+        # Brick 6.1: 2-pass run order (faster)
+        #   1) Human query (already captured)
+        #   2) Primary + Challenger answer independently (parallel)
+        #   3) Evidence populates in parallel; Arbiter judges once
+        # This removes the "everyone revises after seeing each other" round.
+        # ──────────────────────────────────────────────────────────────────
+        two_round_mode = bool(st.session_state.get("two_round_mode", True))
 
-        # Challenger + Evidence (parallel if enabled)
-        if fast_parallel:
+        base_context = convo_context  # do NOT contaminate Primary/Challenger independence
+
+        def _call_role(role_name: str, context: str, committed: Dict[str, str]):
+            return _call(role_name, context, committed)
+
+        if two_round_mode:
             import concurrent.futures as _cf
-            with st.spinner("Challenger + Evidence deliberating…"):
-                with _cf.ThreadPoolExecutor(max_workers=2) as ex:
-                    futs = {
-                        ex.submit(_call, "Challenger", convo_context, committed_after_primary): "Challenger",
-                        ex.submit(_call, "Evidence", convo_context, committed_after_primary): "Evidence",
-                    }
-                    results: Dict[str, Any] = {}
-                    for fut in _cf.as_completed(futs):
-                        rname = futs[fut]
+
+            # Run Primary + Challenger independently, and Evidence concurrently.
+            _render_progress(0)
+            with st.spinner("Primary + Challenger (independent) + Evidence…"):
+                with _cf.ThreadPoolExecutor(max_workers=3) as ex:
+                    fut_primary = ex.submit(_call_role, "Primary", base_context, {})
+                    fut_chall   = ex.submit(_call_role, "Challenger", base_context, {})
+                    fut_evid    = ex.submit(_call_role, "Evidence", base_context, {})
+
+                    # Primary is hard requirement
+                    try:
+                        p_res = fut_primary.result()
+                    except RuntimeError as e:
+                        err_str = str(e)
+                        if "GOVERNANCE BLOCK" in err_str:
+                            st.error(
+                                "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                                f"{err_str}\n\n"
+                                "The panel cannot produce a valid Primary decision under current provider availability."
+                            )
+                        else:
+                            st.error(f"Primary failed: {err_str}")
+                        return
+
+                    # Challenger is strongly preferred; if it fails we continue (arbiter will note)
+                    c_res = None
+                    try:
+                        c_res = fut_chall.result()
+                    except RuntimeError as e:
+                        st.warning(f"Challenger failed (continuing): {str(e)}")
+
+                    # Evidence is best-effort with a soft timeout
+                    e_res = None
+                    evidence_timeout_s = float(st.session_state.get("evidence_soft_timeout_s", 25.0))
+                    try:
+                        e_res = fut_evid.result(timeout=evidence_timeout_s)
+                    except Exception as e:
+                        # Timeout or error: continue to arbitration with explicit marker
                         try:
-                            results[rname] = fut.result()
+                            fut_evid.cancel()
+                        except Exception:
+                            pass
+                        st.info(f"Evidence not ready (continuing to arbitration): {type(e).__name__}")
+
+            # Ingest Primary
+            response_text, chosen_model, tried, epack_meta = p_res
+            _ingest("Primary", response_text, chosen_model, tried, epack_meta)
+            _render_progress(1)
+            _render_role("Primary", response_text)
+
+            # Ingest Challenger (if present)
+            challenger_text = ""
+            if c_res is not None:
+                response_text, chosen_model, tried, epack_meta = c_res
+                challenger_text = response_text
+                _ingest("Challenger", response_text, chosen_model, tried, epack_meta)
+                _render_progress(2)
+                _render_role("Challenger", response_text)
+            else:
+                challenger_text = "Challenger unavailable for this run (provider failures)."
+
+            # Ingest Evidence (if present)
+            evidence_text = ""
+            if e_res is not None:
+                response_text, chosen_model, tried, epack_meta = e_res
+                evidence_text = response_text
+                _ingest("Evidence", response_text, chosen_model, tried, epack_meta)
+                _render_progress(3)
+                _render_role("Evidence", response_text)
+            else:
+                evidence_text = "Evidence timed out or unavailable for this run."
+
+            # Arbiter judges once using all available artifacts.
+            arbiter_context = (
+                base_context
+                + f"\n\nPrimary: {role_responses.get('Primary','')}"
+                + f"\n\nChallenger: {role_responses.get('Challenger', challenger_text)}"
+                + f"\n\nEvidence: {role_responses.get('Evidence', evidence_text)}"
+            )
+
+            committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+            with st.spinner("Arbiter deliberating…"):
+                try:
+                    response_text, chosen_model, tried, epack_meta = _call("Arbiter", arbiter_context, committed_final)
+                    _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
+                except RuntimeError as e:
+                    err_str = str(e)
+                    if "GOVERNANCE BLOCK" in err_str:
+                        st.error(
+                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                            f"{err_str}\n\n"
+                            "The panel cannot produce a valid Arbiter decision under current provider availability."
+                        )
+                    else:
+                        st.error(f"Arbiter failed: {err_str}")
+                    return
+            _render_role("Arbiter", response_text)
+
+        else:
+            # Legacy order (Brick ≤6): Primary → (Challenger + Evidence) → Arbiter
+            # Primary (always first)
+            _render_progress(0)
+            with st.spinner("Primary deliberating…"):
+                try:
+                    response_text, chosen_model, tried, epack_meta = _call(
+                        "Primary",
+                        convo_context,
+                        committed={r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()},
+                    )
+                    _ingest("Primary", response_text, chosen_model, tried, epack_meta)
+                except RuntimeError as e:
+                    err_str = str(e)
+                    if "GOVERNANCE BLOCK" in err_str:
+                        st.error(
+                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                            f"{err_str}\n\n"
+                            "The panel cannot produce a valid Primary decision under current provider availability."
+                        )
+                    else:
+                        st.error(f"Primary failed: {err_str}")
+                    return
+            _render_progress(1)
+            _render_role("Primary", role_responses["Primary"])
+            convo_context += f"\n\nPrimary: {role_responses['Primary']}"
+
+            committed_after_primary = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+
+            # Challenger + Evidence (parallel if enabled)
+            if fast_parallel:
+                import concurrent.futures as _cf
+                with st.spinner("Challenger + Evidence deliberating…"):
+                    with _cf.ThreadPoolExecutor(max_workers=2) as ex:
+                        futs = {
+                            ex.submit(_call, "Challenger", convo_context, committed_after_primary): "Challenger",
+                            ex.submit(_call, "Evidence", convo_context, committed_after_primary): "Evidence",
+                        }
+                        results: Dict[str, Any] = {}
+                        for fut in _cf.as_completed(futs):
+                            rname = futs[fut]
+                            try:
+                                results[rname] = fut.result()
+                            except RuntimeError as e:
+                                err_str = str(e)
+                                if "GOVERNANCE BLOCK" in err_str:
+                                    st.error(
+                                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                                        f"{err_str}\n\n"
+                                        f"The panel cannot produce a valid {rname} decision under current provider availability."
+                                    )
+                                else:
+                                    st.error(f"{rname} failed: {err_str}")
+                                return
+                for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                    response_text, chosen_model, tried, epack_meta = results[rname]
+                    _ingest(rname, response_text, chosen_model, tried, epack_meta)
+                    _render_progress(idx + 1)
+                    _render_role(rname, response_text)
+                    convo_context += f"\n\n{rname}: {response_text}"
+            else:
+                for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
+                    _render_progress(idx)
+                    with st.spinner(f"{rname} deliberating…"):
+                        try:
+                            response_text, chosen_model, tried, epack_meta = _call(rname, convo_context, committed_after_primary)
+                            _ingest(rname, response_text, chosen_model, tried, epack_meta)
                         except RuntimeError as e:
                             err_str = str(e)
                             if "GOVERNANCE BLOCK" in err_str:
@@ -2822,55 +2965,28 @@ def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: 
                             else:
                                 st.error(f"{rname} failed: {err_str}")
                             return
-            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
-                response_text, chosen_model, tried, epack_meta = results[rname]
-                _ingest(rname, response_text, chosen_model, tried, epack_meta)
-                _render_progress(idx + 1)
-                _render_role(rname, response_text)
-                convo_context += f"\n\n{rname}: {response_text}"
-        else:
-            for idx, rname in enumerate(["Challenger", "Evidence"], start=1):
-                _render_progress(idx)
-                with st.spinner(f"{rname} deliberating…"):
-                    try:
-                        response_text, chosen_model, tried, epack_meta = _call(rname, convo_context, committed_after_primary)
-                        _ingest(rname, response_text, chosen_model, tried, epack_meta)
-                    except RuntimeError as e:
-                        err_str = str(e)
-                        if "GOVERNANCE BLOCK" in err_str:
-                            st.error(
-                                "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                                f"{err_str}\n\n"
-                                f"The panel cannot produce a valid {rname} decision under current provider availability."
-                            )
-                        else:
-                            st.error(f"{rname} failed: {err_str}")
-                        return
-                _render_role(rname, response_text)
-                convo_context += f"\n\n{rname}: {response_text}"
+                    _render_role(rname, response_text)
+                    convo_context += f"\n\n{rname}: {response_text}"
 
-        # Arbiter (last)
-        _render_progress(3)
-        committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
-        with st.spinner("Arbiter deliberating…"):
-            try:
-                response_text, chosen_model, tried, epack_meta = _call("Arbiter", convo_context, committed_final)
-                _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
-            except RuntimeError as e:
-                err_str = str(e)
-                if "GOVERNANCE BLOCK" in err_str:
-                    st.error(
-                        "🚨 **Deliberation halted — governance constraint violated**\n\n"
-                        f"{err_str}\n\n"
-                        "The panel cannot produce a valid Arbiter decision under current provider availability."
-                    )
-                else:
-                    st.error(f"Arbiter failed: {err_str}")
-                return
-        _render_progress(4)
-        _render_role("Arbiter", role_responses["Arbiter"])
-        convo_context += f"\n\nArbiter: {role_responses['Arbiter']}"
-
+            # Arbiter (last)
+            _render_progress(3)
+            committed_final = {r: m.split("/")[0].lower() for r, m in active_models_this_turn.items()}
+            with st.spinner("Arbiter deliberating…"):
+                try:
+                    response_text, chosen_model, tried, epack_meta = _call("Arbiter", convo_context, committed_final)
+                    _ingest("Arbiter", response_text, chosen_model, tried, epack_meta)
+                except RuntimeError as e:
+                    err_str = str(e)
+                    if "GOVERNANCE BLOCK" in err_str:
+                        st.error(
+                            "🚨 **Deliberation halted — governance constraint violated**\n\n"
+                            f"{err_str}\n\n"
+                            "The panel cannot produce a valid Arbiter decision under current provider availability."
+                        )
+                    else:
+                        st.error(f"Arbiter failed: {err_str}")
+                    return
+            _render_role("Arbiter", response_text)
     # ── Provider diversity check (before telemetry) ──────────────────────────
     diversity = _check_provider_diversity(active_models_this_turn, failover_history)
     st.session_state["provider_diversity"] = diversity
@@ -3120,70 +3236,6 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
     # TAB 2: EVIDENCE
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
     with tab_evidence:
-        # ═══════════════════════════════════════════════════════════════════
-        # Brick 5 — Explainability Surfacing
-        # ═══════════════════════════════════════════════════════════════════
-        st.markdown("### Explainability (Brick 5)")
-        st.caption("Assumptions registry · Evidence sufficiency · Trace graph (from Commons decision artifact)")
-
-        sid = (st.session_state.get("session_id") or "").strip()
-        if sid:
-            try:
-                trace = client.audit_export_trace(sid)
-            except Exception as _e:
-                trace = {"error": str(_e)}
-        else:
-            trace = {"error": "No active session"}
-
-        if trace.get("error"):
-            st.info("Trace not available yet (publish a checkpoint / decision first).")
-        else:
-            suff = trace.get("evidence_sufficiency") or {}
-            cols = st.columns(4)
-            cols[0].metric("Sufficiency", str(suff.get("label", "—")))
-            cols[1].metric("Score", str(suff.get("score", "—")))
-            cols[2].metric("Verified", f"{suff.get('citations_verified', 0)} / {suff.get('required_verified', 0)}")
-            cols[3].metric("Total cites", str(suff.get("citations_total", 0)))
-
-            with st.expander("Assumptions registry"):
-                assumptions = trace.get("assumptions") or []
-                if not assumptions:
-                    st.write("No explicit assumptions captured.")
-                else:
-                    for a in assumptions[:50]:
-                        st.markdown(f"- {a}")
-
-            with st.expander("Citations"):
-                cites = trace.get("citations") or []
-                if not cites:
-                    st.write("No citations captured in decision artifact.")
-                else:
-                    rows = []
-                    for c in cites[:50]:
-                        if not isinstance(c, dict):
-                            continue
-                        rows.append({
-                            "title": c.get("title"),
-                            "year": c.get("year"),
-                            "source_type": c.get("source_type"),
-                            "evidence_strength": c.get("evidence_strength"),
-                            "verification_status": c.get("verification_status"),
-                            "identifier": c.get("identifier"),
-                        })
-                    st.dataframe(rows, use_container_width=True)
-
-            with st.expander("Evidence trace graph (nodes/edges)"):
-                tr = trace.get("trace") or {}
-                st.write({
-                    "decision_hash": tr.get("decision_hash"),
-                    "prompt_hash": tr.get("prompt_hash"),
-                    "node_count": tr.get("node_count"),
-                    "edge_count": tr.get("edge_count"),
-                })
-                st.dataframe(tr.get("nodes") or [], use_container_width=True)
-                st.dataframe(tr.get("edges") or [], use_container_width=True)
-
-        st.markdown("---")
         st.markdown("### Evidence Items")
         st.caption("All evidence contributions from deliberation. Items without source identifiers are labeled UNVERIFIED MODEL RECALL.")
         
@@ -3477,91 +3529,7 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             f'<div style="font-size:0.78em;color:#888;line-height:1.7;">{" · ".join(g_labels)}</div>',
             unsafe_allow_html=True
         )
-
-        # ── Brick 5: deterministic replay verification (server-side) ─────────
-        with st.expander("Deterministic Replay Verification (Brick 4/5)"):
-            sid = (st.session_state.get("session_id") or "").strip()
-            if not sid:
-                st.info("No active session.")
-            else:
-                st.caption(f"Session ID: `{sid}`")
-
-                col_a, col_b = st.columns([1, 1])
-                with col_a:
-                    verify_clicked = st.button("🔁 Verify replay integrity", key="bw_replay_verify")
-                with col_b:
-                    selftest_clicked = st.button("🧪 Run audit pipeline self-test", key="bw_audit_selftest")
-
-                def _publish_then_verify() -> None:
-                    # 1) Publish checkpoint (this is what writes EPACK blocks in Commons)
-                    try:
-                        pub = client.checkpoint_publish(sid, note="ui_verify_replay")
-                        st.session_state["_last_checkpoint_publish"] = pub
-                    except Exception as e:
-                        st.session_state["_last_checkpoint_publish"] = {"ok": False, "error": str(e)}
-
-                    # 2) Poll chain export until blocks appear (avoids race → 0 blocks)
-                    chain = None
-                    for _ in range(10):
-                        try:
-                            chain = client.audit_export_chain(sid)
-                            if int(chain.get("block_count") or 0) > 0:
-                                break
-                        except Exception as e:
-                            chain = {"ok": False, "error": str(e)}
-                        time.sleep(0.25)
-                    st.session_state["_last_chain_export"] = chain
-
-                    # 3) Replay verify (server-side recompute)
-                    try:
-                        rep = client.audit_replay_verify(sid)
-                        st.session_state["_last_replay_verify"] = rep
-                    except Exception as e:
-                        st.session_state["_last_replay_verify"] = {"ok": False, "error": str(e)}
-
-                if verify_clicked:
-                    _publish_then_verify()
-
-                if selftest_clicked:
-                    # Self-test runs the same pipeline but also shows the chain and replay outputs explicitly.
-                    _publish_then_verify()
-
-                pub = st.session_state.get("_last_checkpoint_publish")
-                if pub:
-                    if pub.get("ok"):
-                        st.success("Checkpoint published (EPACK blocks written).")
-                    else:
-                        st.warning("Checkpoint publish failed (token may be missing checkpoint:publish scope).")
-                        if pub.get("error"):
-                            st.write(pub.get("error"))
-
-                chain = st.session_state.get("_last_chain_export")
-                if chain:
-                    bc = int(chain.get("block_count") or 0) if isinstance(chain, dict) else 0
-                    src = (chain.get("source") if isinstance(chain, dict) else None) or "unknown"
-                    if bc > 0:
-                        st.success(f"Chain export: {bc} block(s) (source: {src}).")
-                        blocks = chain.get("blocks") if isinstance(chain, dict) else None
-                        if isinstance(blocks, list) and blocks:
-                            last = blocks[-1] if isinstance(blocks[-1], dict) else {}
-                            st.caption(f"Latest block hash: `{(last.get('block_hash') or '')[:24]}...`")
-                    else:
-                        st.error(f"Chain export returned 0 blocks (source: {src}).")
-                        if isinstance(chain, dict) and chain.get("error"):
-                            st.write(chain.get("error"))
-
-                rep = st.session_state.get("_last_replay_verify")
-                if rep:
-                    if rep.get("ok"):
-                        st.success(f"Replay verification PASS — blocks verified: {rep.get('total_blocks')}")
-                    else:
-                        # This is the exact symptom you keep hitting
-                        st.error(f"Replay verification FAILED ({rep.get('total_blocks', 0)} blocks)")
-                    if rep.get("error"):
-                        st.write(rep.get("error"))
-                    if isinstance(rep.get("results"), list):
-                        st.dataframe(rep.get("results"), use_container_width=True)
-
+    
         st.markdown('<div style="height:8px;"></div>', unsafe_allow_html=True)
     
         # Line 3: Active Model Stack
