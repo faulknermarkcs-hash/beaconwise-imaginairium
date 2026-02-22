@@ -1635,45 +1635,6 @@ def render_session_controls(client: CommonsClient) -> None:
                 else:
                     st.error(f"Reload failed: {e}")
 
-    # ------------------------------------------------------------------
-    # Brick 7 — Policy Runtime (pinned + auditable)
-    # ------------------------------------------------------------------
-    with st.expander("Policy (Brick 7)", expanded=False):
-        try:
-            active = client.policies_active()
-            a = (active.get("active") or {})
-            st.write({
-                "policy_id": a.get("policy_id"),
-                "policy_version": a.get("policy_version"),
-                "policy_sha256": a.get("policy_sha256"),
-            })
-            if active.get("errors"):
-                st.warning({"policy_validation_errors": active.get("errors")})
-
-            # Admin-only activation (will 403 if token lacks workspace:admin)
-            pol_list = client.policies_list()
-            items = pol_list.get("items") or []
-            options = []
-            for it in items:
-                pid = it.get("policy_id")
-                pv = it.get("policy_version")
-                if pid and pv:
-                    options.append(f"{pid} @ {pv}")
-
-            if options:
-                choice = st.selectbox("Switch active policy (admin)", options, index=options.index(f"{a.get('policy_id')} @ {a.get('policy_version')}") if f"{a.get('policy_id')} @ {a.get('policy_version')}" in options else 0)
-                if st.button("Activate selected policy"):
-                    pid, pv = choice.split(" @ ", 1)
-                    try:
-                        client.policies_set_active(pid, pv)
-                        st.success("Active policy updated. New sessions will pin this policy.")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Activate failed: {e}")
-        except Exception as e:
-            st.info(f"Policy registry unavailable: {e}")
-
-
 def _run_deliberation(client: CommonsClient, sid: str, question: str, ui_flags: dict) -> None:
     """Run full multi-AI governed deliberation via Commons inference endpoint.
 
@@ -3185,6 +3146,75 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
             for run_cites in st.session_state.get("evidence_citations", {}).values():
                 all_resolved.extend(run_cites)
 
+            # ── Brick 8: Evidence Supply Chain Integrity (Commons-backed cache) ──
+            st.markdown("---")
+            st.markdown("#### Evidence Integrity (Brick 8)")
+            st.caption("Resolve DOI/PMID/URL into cached metadata with freshness scoring + drift alerts.")
+
+            if "evidence_integrity" not in st.session_state:
+                st.session_state["evidence_integrity"] = None
+
+            col_resolve, col_drift = st.columns(2)
+            with col_resolve:
+                if st.button("🔎 Resolve & Cache Evidence", use_container_width=True):
+                    try:
+                        # Prefer structured candidates from Commons-resolved citations if present
+                        cand = []
+                        for c in all_resolved[:12]:
+                            k = c.get("kind")
+                            ident = c.get("identifier")
+                            if isinstance(k, str) and isinstance(ident, str) and k and ident:
+                                cand.append({"kind": k, "identifier": ident})
+                        if cand:
+                            st.session_state["evidence_integrity"] = client.evidence_resolve(candidates=cand, max_items=12)
+                        else:
+                            # Fallback to resolving from the latest evidence message text
+                            latest_ev_text = (evidence_msgs[-1].get("content", "") if evidence_msgs else "")
+                            st.session_state["evidence_integrity"] = client.evidence_resolve(text=latest_ev_text, max_items=12)
+                    except Exception as e:
+                        st.error(f"Evidence resolve failed: {e}")
+
+            with col_drift:
+                if st.button("🧭 Show Drift Alerts", use_container_width=True):
+                    try:
+                        st.session_state["evidence_drift"] = client.evidence_drift(limit=50)
+                    except Exception as e:
+                        st.error(f"Drift fetch failed: {e}")
+
+            integ = st.session_state.get("evidence_integrity")
+            if isinstance(integ, dict) and integ.get("ok"):
+                cache = integ.get("cache") or {}
+                st.markdown(
+                    f"**Cache:** {cache.get('hits',0)} hit(s), {cache.get('misses',0)} miss(es), "
+                    f"{cache.get('drift_events',0)} drift event(s)"
+                )
+                items = integ.get("items") or []
+                # Render compact table
+                rows = []
+                for it in items[:12]:
+                    drift = (it.get("drift") or {})
+                    rows.append({
+                        "kind": it.get("kind"),
+                        "identifier": it.get("identifier"),
+                        "year": it.get("year"),
+                        "freshness": it.get("freshness_score"),
+                        "drift": "YES" if drift.get("changed") else "",
+                        "evidence_id": it.get("evidence_id"),
+                    })
+                if rows:
+                    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+            drift_payload = st.session_state.get("evidence_drift")
+            if isinstance(drift_payload, dict) and drift_payload.get("ok"):
+                events = drift_payload.get("events") or []
+                if events:
+                    st.warning(f"Evidence drift detected: {len(events)} recent event(s).")
+                    st.dataframe(events[:20], use_container_width=True, hide_index=True)
+                else:
+                    st.success("No evidence drift events in cache.")
+
+            st.markdown("---")
+
             def _extract_links(text: str):
                 """Return (urls, dois) found in text."""
                 _urls = _re.findall(r'https?://[^\s<>"'']+', text)
@@ -3484,7 +3514,65 @@ def render_workspace(client: CommonsClient, ui_flags: Dict[str, Any]) -> None:
         st.caption("Export verifiable artifacts for independent review. EPACK exports can be verified in the auditor dashboard.")
         
         sid = (st.session_state.get("session_id") or "").strip()
-        
+
+        # ── Brick 9–12: Ops + Oversight + Deployment + Liability ─────────
+        with st.expander("Brick 9–12: Ops / Oversight / Deployment / Liability", expanded=False):
+            cols = st.columns(2)
+            with cols[0]:
+                st.markdown("**Deployment status (Brick 11)**")
+                try:
+                    st.json(client.deployment_status())
+                except Exception as e:
+                    st.caption(f"Deployment status unavailable: {e}")
+
+                st.markdown("**Telemetry summary (Brick 9)**")
+                if sid:
+                    try:
+                        st.json(client.telemetry_summary(sid))
+                    except Exception as e:
+                        st.caption(f"Telemetry unavailable: {e}")
+                else:
+                    st.caption("Start a session to view telemetry.")
+
+            with cols[1]:
+                st.markdown("**Oversight queue (Brick 10)**")
+                try:
+                    q = client.oversight_queue()
+                    items = q.get("items") or []
+                    st.caption(f"Queue items: {len(items)}")
+                    if sid and st.button("Enqueue current session for review", use_container_width=True):
+                        client.oversight_enqueue(sid, reason="manual_review", severity="MEDIUM", note="")
+                        st.success("Enqueued.")
+                    if items:
+                        st.dataframe(items[:25], use_container_width=True)
+                except Exception as e:
+                    st.caption(f"Oversight unavailable: {e}")
+
+                st.markdown("**Liability log (Brick 12)**")
+                if sid:
+                    try:
+                        log = client.liability_log(sid)
+                        st.caption(f"Liability records: {log.get("count", 0)}")
+                        if st.button("Add liability record for current session", use_container_width=True):
+                            # best-effort decision hash from latest chain export
+                            dh = ""
+                            try:
+                                ch = client.audit_export_chain(sid)
+                                blocks = ch.get("blocks") or []
+                                if blocks and isinstance(blocks[-1], dict):
+                                    dh = blocks[-1].get("payload_hash") or ""
+                            except Exception:
+                                pass
+                            client.liability_add(sid, decision_hash=dh, domain=str(st.session_state.get("domain", "GENERAL")), risk_level="UNKNOWN", responsibility="human")
+                            st.success("Logged.")
+                        items = (log.get("items") or [])
+                        if items:
+                            st.dataframe(items[-25:], use_container_width=True)
+                    except Exception as e:
+                        st.caption(f"Liability unavailable: {e}")
+                else:
+                    st.caption("Start a session to log liability.")
+
         # Export buttons
         col1, col2, col3 = st.columns(3)
         
